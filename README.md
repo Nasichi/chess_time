@@ -2,7 +2,7 @@
 
 Train a chess model on Lichess games (imitation learning, then Stockfish ablations, evolution and self-play research) and run it as a Lichess bot. The full plan, decisions and research questions are in [plan.md](plan.md).
 
-Status: Milestone 1 (data pipeline, Chessformer model, supervised trainer with exact resume, session runner, benchmarks) is implemented and tested on CPU. Nothing has run on the GPU yet.
+Status: the data pipeline, Chessformer model, supervised trainer with exact resume, session runner and benchmarks (Milestone 1) and the engine, Rust MCTS, match tools and Lichess bot launcher (Phase 4) are implemented and tested on CPU. Nothing has run on the GPU yet.
 
 ## Setup
 
@@ -13,7 +13,7 @@ Requirements: Linux x86-64, an AMD GPU that ROCm supports (developed for an RX 6
 export PATH="$HOME/.cargo/bin:$PATH"
 
 uv sync                    # torch 2.15 + ROCm 10.0 (gfx1030 libraries only), builds rust/chess_time_core
-scripts/fetch_tools.sh     # Stockfish 19 and fastchess into tools/ (git-ignored)
+scripts/fetch_tools.sh     # Stockfish 19, fastchess and lichess-bot into tools/ (git-ignored)
 uv run pytest              # CPU only; the tests hide the GPU
 ```
 
@@ -22,15 +22,19 @@ After editing Rust code, `uv sync` (or any `uv run`) rebuilds the extension. `ca
 ## Layout
 
 ```
-rust/chess_time_core/   PGN streaming reader (zstd), movetext → packed plies (shakmaty), PyO3 bindings
+rust/chess_time_core/   PGN streaming reader (zstd), movetext → packed plies, PUCT MCTS (shakmaty), PyO3 bindings
 src/chess_time/
   data/    format (40-byte ply records), lichess (fetch), index (samples), dataset (batches),
            features (model inputs, 4288-action policy encoding), sf_label (Stockfish labels)
   model/   chessformer.py (square tokens, rating conditioning, Geometric Attention Bias, heads)
   train/   config, sl (supervised trainer), checkpoint
-  ops/     cli (`chess-time`), runner (sessions), report, bench
+  engine/  net (checkpoint → evaluation), player (Strength / TargetElo), uci (chess-time-uci), play (terminal)
+  search/  mcts (batched search driver), timeman (time per move for 3+0 / 3+2)
+  eval/    book (opening EPDs), match (fastchess, Stockfish ladder)
+  ops/     cli (`chess-time`), runner (sessions), report, bench, bot (lichess-bot launcher)
 configs/   one YAML per run (a0_s5m = first real run, tiny_cpu = CPU smoke test)
 jobs/      queue.yaml for GPU sessions
+scripts/   fetch_tools.sh, uci.sh (UCI launcher for GUIs, fastchess and lichess-bot)
 data/ runs/ tools/   git-ignored
 ```
 
@@ -95,3 +99,53 @@ uv run chess-time data index --months 2026-10 --out data/index/smoke
 uv run chess-time data index --months 2026-10 --out data/index/smoke_val --no-balance --max-samples 4096 --seed 1
 uv run chess-time train configs/tiny_cpu.yaml
 ```
+
+## Playing against it
+
+Everything runs on the CPU by default (`--device cpu` hides the GPU), so you can play while a training session has the GPU. With a 5M model a policy move takes ~8 ms and the search runs at ~450 nodes/s on the CPU.
+
+```bash
+# Terminal: you type moves in SAN or UCI; undo, resign, fen, quit, help.
+uv run chess-time play --run runs/a0_s5m                     # Strength mode, ~1 s search per move
+uv run chess-time play --run runs/a0_s5m --elo 1400 --tc 3+2 --color black   # plays like a 1400, with clocks
+uv run chess-time play --run runs/tiny_cpu                   # the CPU smoke-test model (very weak)
+```
+
+Games are saved under `runs/play/`. In a chess GUI (En Croissant, Cute Chess, ...), add `scripts/uci.sh` as a UCI engine; extra arguments such as `--checkpoint runs/tiny_cpu` go in the GUI's engine arguments. The engine options are:
+
+| Option | Meaning |
+|---|---|
+| `UCI_LimitStrength`, `UCI_Elo` | TargetElo mode at that rating (policy sampling, no search unless `Nodes` > 1) |
+| `Nodes` | fixed search nodes per move; 0 = by the clock in Strength mode; 1 = no search |
+| `Temperature` | sampling temperature in percent (-1 = 0 in Strength, 100 in TargetElo) |
+| `StrengthElo` | rating conditioning in Strength mode (default 2800) |
+| `MoveOverhead`, `Threads`, `Checkpoint`, `UCI_ShowWDL` | lag reserve (ms), CPU threads, run directory, WDL in info lines |
+
+## Matches and the Stockfish ladder (CPU-heavy; start them yourself)
+
+```bash
+uv run chess-time book --months 2026-10 --out data/books/val.epd        # 1000 openings from 2000+ games
+uv run chess-time match --a "run=runs/a0_s5m Nodes=800" --b "run=runs/a0_s5m Nodes=1" --games 200 --nodes 800
+uv run chess-time match --a "run=runs/a0_s5m" --b "stockfish UCI_Elo=1600" --games 100 --tc 10+0.1 --sprt 0 10
+uv run chess-time ladder --engine "run=runs/a0_s5m" --elos 1320 1600 1900 2200 --games 100 --tc 10+0.1
+```
+
+Engine specs: `run=<dir>` is our engine (plus any UCI option as `Name=value`), `stockfish UCI_Elo=N` is Stockfish limited to N (1320-3190), `cmd=<path>` any UCI engine. Results (PGN, `result.json`, `ladder.md` with a maximum-likelihood rating on Stockfish's scale) go to `runs/matches/` and `runs/ladder/`.
+
+## Lichess bot
+
+One-time setup:
+
+1. Create a **new** Lichess account for the bot and don't play any games with it.
+2. Logged in as the bot account, create an API token at https://lichess.org/account/oauth/token with the scope "Play games with the bot API" (`bot:play`). Store it outside the repo: `mkdir -p ~/.config/chess_time && install -m 600 /dev/stdin ~/.config/chess_time/lichess_token`, paste, Ctrl-D (or export `LICHESS_BOT_TOKEN`).
+3. `uv run chess-time bot --upgrade` turns the account into a BOT account. **This is irreversible** and asks for confirmation.
+
+Each session (you start it; Ctrl-C stops after the current game):
+
+```bash
+uv run chess-time bot --run runs/a0_s5m --only YOUR_USERNAME     # private test: only you can challenge it
+uv run chess-time bot --run runs/a0_s5m                          # Strength mode, rated and casual
+uv run chess-time bot --run runs/a0_s5m --mode target --elo 1500 # TargetElo, casual games only
+```
+
+It accepts standard 3+0, 3+1 and 3+2 games, one at a time; `--matchmaking` also challenges other bots when idle. To play it yourself, open the bot's profile from your own account and use "Challenge to a game". Logs and PGNs go to `runs/bot/`. During a training session keep `--device cpu` (the default).

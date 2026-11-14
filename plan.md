@@ -9,7 +9,7 @@
 | D4 | Compute schedule | **The GPU is only available in sessions you start by hand**, typically overnight. Runs are split across sessions and resumed exactly where they stopped (§3). |
 | D5 | Language | Python for models and training. **Rust is fine** for hot paths: PGN parsing, move generation, MCTS, the self-play game farm. |
 | D6 | Disk | About **100 GB** of the 152 GB free disk is available for data. |
-| D7 | Status | **Milestone 1 implemented (2026-11-14)**: Phases 0–3 as CPU-tested code (data pipeline, model, trainer, session runner, benchmarks). **Nothing has run on the GPU yet**; the first GPU session is yours to start (README, "First GPU session"). |
+| D7 | Status | **Milestone 1 implemented (2026-11-14)**: Phases 0–3 as CPU-tested code (data pipeline, model, trainer, session runner, benchmarks). **Phase 4 code done (2026-11-14)**: UCI engine, terminal play, Rust MCTS, time management, match tools and Stockfish ladder, lichess-bot launcher. **Nothing has run on the GPU yet**; the first GPU session is yours to start (README, "First GPU session"). |
 | D8 | Scheduling | **No automatic scheduling.** You start every GPU job, CPU-heavy job and bot session yourself (§3). |
 | D9 | Lichess accounts | **One bot account.** Rated games are played in Strength mode; TargetElo mode plays casual games only (§12). |
 | D10 | Time control | **3-minute blitz: 3+0, and 3+2 with increment.** This drives the data focus, search budget and time management. |
@@ -306,19 +306,19 @@ The idea is to reward the network for winning material, using the piece values t
 - **Architecture:** a UCI engine. The front end is Python (model loading, PyTorch inference); the search core is **Rust** (PyO3 + maturin, built through uv).
 - **Move generation:** `shakmaty` (GPL-3.0) or `cozy-chess` (MIT).
 - **Inference:** Rust asks Python for batched evaluations, so all ROCm code stays inside PyTorch. A possible later option for deployment: ONNX Runtime (MIGraphX), which removes the Python dependency.
-- **Search:** PUCT MCTS with virtual loss and batched leaf evaluation, tree reuse between moves, repetition, 50-move and mate handling. Gumbel root selection is available too, since the self-play code already has it.
-- **UCI options:**
-  - `Mode` = `Strength` | `TargetElo`
-  - `TargetElo` (e.g. 600–2600)
-  - `Nodes`, `Temperature`, `ValueSource` = `human` | `engine` | `mix`
-  - `KLLambda` (for anchored search)
+- **Search (implemented, `rust/chess_time_core/src/mcts.rs`):** PUCT MCTS with virtual loss, FPU reduction and batched leaf evaluation, tree reuse between moves, twofold repetition / 50-move / insufficient material / mate handling, and draw tracking for WDL output. Rating conditioning follows the side to move inside the tree. Gumbel root selection comes with the self-play code.
+- **UCI options (implemented):**
+  - the standard `UCI_LimitStrength` + `UCI_Elo` switch to TargetElo mode, so chess GUIs show them as a strength slider
+  - `UCI_Opponent` (sent by GUIs and lichess-bot) sets the opponent's rating conditioning
+  - `Nodes`, `Temperature`, `StrengthElo`, `MoveOverhead`, `Threads`, `Checkpoint`, `UCI_ShowWDL`
+  - later: `ValueSource` = `human` | `engine` | `mix`, `KLLambda` (for anchored search)
 - **Strength mode:** engine source (or human source at maximum rating), argmax or low temperature, full MCTS, the engine value head when available.
 - **TargetElo mode:** human source at a *calibrated* conditioning rating, sampling temperature around 1, and small or adaptive search (more search at higher targets, Allie-style). A calibration table maps the requested Elo to (conditioning Elo, temperature, nodes); it is fitted from measurements and optionally tuned by E1/RQ5.
 - **Time management (3+0 and 3+2):**
   - A 3+0 game allows about 4 s per move on average. Budget roughly remaining/30 + 0.75 × increment per move.
   - Keep a lag reserve for Lichess (lichess-bot's `move_overhead`; start at ~200–300 ms and measure).
   - Below ~10 s left, switch to a small search. Below ~3 s, play the policy move directly.
-  - Node-rate targets: GPU ≥ 3k nodes/s (≈10k nodes per move); CPU-only fallback ≥ 300 nodes/s.
+  - Node-rate targets: GPU ≥ 3k nodes/s (≈10k nodes per move); CPU-only fallback ≥ 300 nodes/s. **Measured on the CPU (5M model, batch 16): ~450 nodes/s, ~8 ms per policy-only move.**
   - Tune the coefficients with E1, separately for 3+0 and 3+2.
 
 ## 11. Evaluation harness
@@ -336,14 +336,14 @@ The idea is to reward the network for winning material, using the piece values t
 
 ## 12. Lichess deployment
 1. **Account.** Create a **new, dedicated** Lichess account for the bot. Upgrading to BOT through the API (token scope `bot:play`) requires an account with zero games played, and the upgrade is **irreversible**: the account can never play through the website again. Your personal account can't be used.
-2. **Bridge.** Set up [lichess-bot](https://github.com/lichess-bot-devs/lichess-bot) (Python ≥3.11, Docker available) to run our UCI engine.
+2. **Bridge.** [lichess-bot](https://github.com/lichess-bot-devs/lichess-bot), pinned by commit and installed with its own virtualenv by `scripts/fetch_tools.sh`. `chess-time bot` writes its config (`runs/bot/config.yml`) and passes the token through the environment only (`LICHESS_BOT_TOKEN` or `~/.config/chess_time/lichess_token`).
 3. **Challenge filter (`config.yml`).** Standard chess only. Accept 3-minute games with an increment of 0–2 s (3+0, 3+1, 3+2). Use `matchmaking` to challenge other bots at 3+0 and 3+2. Check the exact key names against `config.yml.default` during setup.
 4. **One account, two modes.** A bot account has a single blitz rating, so:
    - **Rated games:** always Strength mode, so the rating tracks real progress.
    - **TargetElo sessions:** accept **casual games only**, so they don't affect the rating.
    - The mode is fixed per bot session (set in `config.yml`), so switching modes means restarting the bot.
 5. **Rules:** no UltraBullet, no lobby or pools, no regular tournaments (bot-only events exist). Rated games against humans move ratings by half the usual amount.
-6. **Hosting.** On this PC, started by you (`uv run chess-time bot`). It uses the GPU when no training session is running, and the CPU-only fallback otherwise. At 3+0, measure lag and set `move_overhead` before playing rated games.
+6. **Hosting.** On this PC, started by you (`uv run chess-time bot`, `--device cpu` by default). Use `--device cuda` only when no training session is running. `--only USER` limits a session to your own challenges for testing. At 3+0, measure lag and tune `move_overhead` before playing rated games.
 
 ### Playing against it yourself
 Everything goes through the UCI engine (§10), so the same checkpoints and modes are available everywhere. Local play needs no Lichess account and no GPU: policy-only play with a 5M model is fast enough on the CPU, so you can play during the day while the GPU is busy.
@@ -366,9 +366,9 @@ chess_time/
     search/    Python wrapper around the Rust MCTS, time manager
     evo/       es.py (low-rank ES, league), tune.py (SPSA / CMA-ES), optional ga_eval.py
     selfplay/  Gumbel expert iteration, PPO with material rewards (S2), replay buffer, KL anchor
-    engine/    uci.py (Strength / TargetElo modes), play.py (terminal play)
-    eval/      move_matching.py, puzzles.py, match.py (fastchess + SPRT), calibration.py
-    ops/       session runner (--hours / --until, graceful stop), session report, bot launcher
+    engine/    net.py (checkpoint → evaluation), player.py (Strength / TargetElo), uci.py, play.py (terminal play)
+    eval/      book.py (opening EPDs), match.py (fastchess + SPRT, Stockfish ladder); later puzzles.py, calibration.py
+    ops/       session runner (--hours / --until, graceful stop), session report, bench, bot.py (lichess-bot launcher)
   configs/     one YAML per experiment / arm
   jobs/        queue.yaml
   scripts/     fetch_tools.sh, uci.sh (UCI launcher for chess GUIs)
@@ -386,7 +386,7 @@ See `pyproject.toml`: torch from the PyTorch `rocm10.0` index (gfx1030 libraries
 | **1. Data** | Rust PGN packer, ply shards, loader (**code done**; loader ~1.9M positions/s on CPU). Remaining: fetch the months, Stockfish labelling of the 50M subset | 0 (CPU) | ≥100M positions packed; loader faster than training; labels done |
 | **2. Ops** | Job queue, session runner with stop and exact resume, session report (**done**; resume is bit-identical on CPU in tests) | 0 | A run killed and resumed matches an uninterrupted run (up to floating-point non-determinism) |
 | **3. Baseline A0** | 5M Chessformer, human only | 1–2 | ≥50 % move-matching |
-| **4. Engine and bot** | Policy-only UCI wrapper and `chess-time play` first (usable on the CPU), then Rust MCTS, fastchess harness, Stockfish ladder, time management, bot online at 3+0 / 3+2 | 1 (evaluation) | Ladder Elo known for A0 policy-only and with MCTS |
+| **4. Engine and bot** | UCI engine and `chess-time play`, Rust MCTS, time management, fastchess harness, Stockfish ladder, lichess-bot launcher (**code done**, tested on CPU). Remaining: ladder runs for A0, lag measurement, bot online at 3+0 / 3+2 | 1 (evaluation) | Ladder Elo known for A0 policy-only and with MCTS |
 | **5. RQ1 ablation** | Arms A1–A3, seeds, label-budget sweep | ~6–10 | RQ1 write-up |
 | **6. RQ2/RQ3** | Rust game farm; continued-supervised vs ES vs self-play, from A0 and then from the best SF arm | ~12–18 | RQ2/RQ3 write-up |
 | **6b. RQ6 (optional)** | S2: PPO with material rewards R0–R2 on the Phase 6 game farm | ~4–8 | RQ6 write-up |

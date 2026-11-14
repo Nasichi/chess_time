@@ -189,6 +189,27 @@ def _add_match_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--out", type=Path, help="output directory (default under runs/)")
 
 
+def cmd_bot(args: argparse.Namespace) -> None:
+    from chess_time.ops.bot import BotConfig, run_bot
+
+    if args.upgrade:
+        print("This turns the account of your token into a BOT account. It is irreversible: the account")
+        print("can never play through the website again, and it must not have played any games.")
+        if input("Type 'upgrade' to continue: ").strip() != "upgrade":
+            raise SystemExit("Not upgraded.")
+    cfg = BotConfig(
+        mode=args.mode,
+        elo=args.elo,
+        checkpoint=args.run,
+        device=args.device,
+        threads=args.threads,
+        nodes=args.nodes,
+        matchmaking=args.matchmaking,
+        only=args.only or [],
+    )
+    raise SystemExit(run_bot(cfg, upgrade=args.upgrade))
+
+
 def _add_deadline_args(parser: argparse.ArgumentParser) -> None:
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--hours", type=float, help="stop after this many hours")
@@ -307,6 +328,20 @@ def build_parser() -> argparse.ArgumentParser:
     ld.add_argument("--elos", type=int, nargs="+", default=[1320, 1600, 1900, 2200, 2500])
     _add_match_args(ld)
     ld.set_defaults(func=cmd_ladder)
+
+    bt = sub.add_parser("bot", help="run the Lichess bot (lichess-bot; token from LICHESS_BOT_TOKEN)")
+    bt.add_argument("--mode", choices=["strength", "target"], default="strength")
+    bt.add_argument("--elo", type=int, default=1500, help="target rating in --mode target")
+    bt.add_argument("--run", default="runs/a0_s5m", help="run directory or checkpoint file")
+    bt.add_argument("--device", default="cpu", help="cpu (default) or cuda (only when no training runs)")
+    bt.add_argument("--threads", type=int, default=4, help="CPU threads for the network")
+    bt.add_argument("--nodes", type=int, default=0, help="fixed search nodes (0 = by time / policy only)")
+    bt.add_argument("--matchmaking", action="store_true", help="challenge other bots at 3+0 / 3+2 when idle")
+    bt.add_argument("--only", nargs="+", metavar="USER", help="accept challenges only from these accounts")
+    bt.add_argument(
+        "--upgrade", action="store_true", help="upgrade the token's account to BOT (irreversible)"
+    )
+    bt.set_defaults(func=cmd_bot)
 
     lb = sub.add_parser("label", help="Stockfish labels for the first N positions of an index (CPU)")
     lb.add_argument("--index", type=Path, required=True)

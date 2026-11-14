@@ -22,7 +22,7 @@
         "enabled": false
     },
     "opening": {
-        "file": "/tmp/pytest-of-tobi/pytest-36/test_match_end_to_end0/book.epd",
+        "file": "/tmp/pytest-of-tobi/pytest-38/test_match_end_to_end0/book.epd",
         "format": 0,
         "order": 0,
         "plies": -1,
@@ -32,7 +32,7 @@
         "additional_lines_rgx": [],
         "event_name": "Fastchess Tournament",
         "site": "?",
-        "file": "/tmp/pytest-of-tobi/pytest-36/test_match_end_to_end0/m/games.pgn",
+        "file": "/tmp/pytest-of-tobi/pytest-38/test_match_end_to_end0/m/games.pgn",
         "notation": 0,
         "append_file": false,
         "track_nodes": true,
@@ -92,7 +92,7 @@
             "name": "tiny",
             "dir": "",
             "cmd": "scripts/uci.sh",
-            "args": "--checkpoint /tmp/pytest-of-tobi/pytest-36/test_match_end_to_end0/run --device cpu",
+            "args": "--checkpoint /tmp/pytest-of-tobi/pytest-38/test_match_end_to_end0/run --device cpu",
             "restart": false,
             "options": [
                 [
