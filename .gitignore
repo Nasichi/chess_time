@@ -10,6 +10,6 @@ target/
 *.so
 
 # Data, runs, external tools (large, local only)
-data/
-runs/
-tools/
+/data/
+/runs/
+/tools/

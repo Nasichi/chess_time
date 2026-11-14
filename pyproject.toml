@@ -7,9 +7,7 @@ requires-python = ">=3.12,<3.14"
 dependencies = [
     "chess-time-core",
     "chess>=1.11",
-    "huggingface-hub>=0.30",
     "numpy>=2.0",
-    "polars>=1.20",
     "pyyaml>=6.0",
     "tensorboard>=2.18",
     "tqdm>=4.66",
