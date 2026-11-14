@@ -1,6 +1,8 @@
 """Supervised imitation training with exact resume.
 
-A run lives in runs/<name>/: config.yaml, checkpoints/, metrics.jsonl, tb/ (TensorBoard), state.json.
+A run lives in runs/<name>/: config.yaml, checkpoints/ (the last few full checkpoints, for resuming),
+snapshots/ (permanent model-only backups every `snapshot_every` steps), metrics.jsonl, tb/
+(TensorBoard), state.json.
 Training stops when total_steps is reached, at a deadline, after max_steps, or when `should_stop()`
 returns True; in every case a checkpoint is written first.
 
@@ -258,6 +260,17 @@ class Trainer:
         self._write_state()
         return path
 
+    def snapshot(self) -> Path:
+        state = {
+            "model": self.model.state_dict(),
+            "model_config": self.model.config_dict(),
+            "config": self.cfg.to_dict(),
+            "step": self.step,
+            "positions": self.positions,
+            "git_commit": checkpoint.git_commit(),
+        }
+        return checkpoint.save_snapshot(self.run_dir / "snapshots" / f"step-{self.step:08d}.pt", state)
+
     def _write_state(self, reason: str | None = None) -> None:
         state = {
             "name": self.cfg.name,
@@ -363,6 +376,8 @@ class Trainer:
                 self._account(session_start)
                 session_start = time.time()
                 self.save()
+            if cfg.train.snapshot_every and self.step % cfg.train.snapshot_every == 0:
+                self.snapshot()
 
             if self.step >= cfg.optim.total_steps:
                 reason = "done"

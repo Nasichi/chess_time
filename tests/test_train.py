@@ -113,3 +113,14 @@ def test_learning_beats_uniform(indexes, tmp_path):
     assert after["policy_loss"] < before["policy_loss"] - 1.0
     # Random games: the best possible accuracy is ~1/(legal moves); beat a uniform legal guess.
     assert after["move_matching"] > 0.03
+
+
+def test_snapshots_are_kept_and_playable(indexes, tmp_path):
+    from chess_time.engine.net import Net
+
+    trainer = sl.Trainer(tiny_config(indexes, snapshot_every=5, keep_ckpts=1), tmp_path, log=quiet)
+    trainer.train(max_steps=12)
+    snaps = sorted(p.name for p in (tmp_path / "snapshots").glob("*.pt"))
+    assert snaps == ["step-00000005.pt", "step-00000010.pt"]
+    net = Net(tmp_path / "snapshots" / "step-00000010.pt")
+    assert net.step == 10

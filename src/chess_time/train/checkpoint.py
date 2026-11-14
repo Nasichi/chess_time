@@ -55,6 +55,15 @@ def save(ckpt_dir: Path, step: int, state: dict, keep: int) -> Path:
     return path
 
 
+def save_snapshot(path: Path, state: dict) -> Path:
+    """A permanent model-only file (weights + configs), loadable for play like a checkpoint."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".pt.tmp")
+    torch.save(state, tmp)
+    os.replace(tmp, path)
+    return path
+
+
 def latest(ckpt_dir: Path) -> Path | None:
     pointer = ckpt_dir / "latest"
     if not pointer.exists():

@@ -90,11 +90,19 @@ If step 1 or 2 fails on gfx1030, see plan.md §2 for fallbacks: the `rocm7.2` in
 
 ## Sessions
 
-- `chess-time run --hours H` or `--until HH:MM` works through `jobs/queue.yaml`. Jobs continue in later sessions until `total_steps` or their `gpu_hours` budget is reached.
-- Stopping: `chess-time stop` from another terminal, Ctrl-C, or the deadline. Each one finishes the current step, validates, writes a checkpoint and exits. A second Ctrl-C at least 2 s later aborts immediately.
-- After each session, `runs/<job>/report.md` shows progress, GPU-hours and move-matching per rating bin. TensorBoard logs are in `runs/<job>/tb`, raw metrics in `runs/<job>/metrics.jsonl`.
+```bash
+uv run chess-time run --background     # train through jobs/queue.yaml until you stop it (survives closing the terminal)
+uv run chess-time status               # running?, step, speed, time left, latest validation, snapshots
+uv run chess-time stop                 # finish the current step, validate, checkpoint, exit (~1 min)
+uv run chess-time run --background     # resume exactly where it stopped
+```
+
+- Without `--background`, `chess-time run` stays in the terminal (Ctrl-C stops it like `chess-time stop`; a second Ctrl-C at least 2 s later aborts immediately). `--hours H` or `--until HH:MM` add a deadline.
+- Jobs run by priority and continue across sessions until their `total_steps` (or an optional `gpu_hours` budget). The queue holds A0, then A0 with a second seed; the Stockfish arms are listed but disabled until their labels exist.
+- **Backups:** `runs/<job>/checkpoints/` keeps the last 3 full checkpoints (every 2,000 steps, ~14 min, with optimizer state) for resuming. `runs/<job>/snapshots/step-XXXXXXXX.pt` keeps a model-only snapshot every 10,000 steps (~70 min, 22 MB) that is never deleted. Both kinds work wherever a checkpoint is accepted, e.g. `chess-time play --run runs/a0_s5m/snapshots/step-00040000.pt`.
+- **TensorBoard:** `uv run tensorboard --logdir runs --host 127.0.0.1` and open http://127.0.0.1:6006 (losses, learning rate, throughput, validation, move-matching per rating bin). Raw metrics: `runs/<job>/metrics.jsonl`; after each session `runs/<job>/report.md`.
 - `chess-time train CONFIG` runs a single config outside the queue (`--device cpu`, `--max-steps`, `--hours`).
-- Resuming checks the config: changing the seed, data, model or loss of an existing run is refused. Start a new run name instead.
+- Resuming checks the config: changing the seed, data, model, loss or labels of an existing run is refused. Start a new run name instead.
 
 CPU smoke test of the whole pipeline (uses about 20k games of 2026-10):
 

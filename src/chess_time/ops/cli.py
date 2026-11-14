@@ -67,10 +67,19 @@ def cmd_train(args: argparse.Namespace) -> None:
 
 
 def cmd_run(args: argparse.Namespace) -> None:
-    from chess_time.ops.runner import parse_deadline, run_session
+    from chess_time.ops.runner import parse_deadline, run_session, start_background
 
+    if args.background:
+        start_background(args)
+        return
     for result in run_session(args.queue, parse_deadline(args.hours, args.until), device=args.device):
         print(json.dumps(result))
+
+
+def cmd_status(args: argparse.Namespace) -> None:
+    from chess_time.ops.runner import status
+
+    print(status())
 
 
 def cmd_stop(args: argparse.Namespace) -> None:
@@ -273,11 +282,15 @@ def build_parser() -> argparse.ArgumentParser:
     _add_deadline_args(tr)
     tr.set_defaults(func=cmd_train)
 
-    run = sub.add_parser("run", help="GPU session: work through the job queue until the deadline")
+    run = sub.add_parser("run", help="GPU session: work through the job queue (until stopped, or a deadline)")
     run.add_argument("--queue", type=Path, default=Path("jobs/queue.yaml"))
     run.add_argument("--device", help="override every job's device")
+    run.add_argument("--background", action="store_true", help="detach from the terminal; log to runs/")
     _add_deadline_args(run)
     run.set_defaults(func=cmd_run)
+
+    st = sub.add_parser("status", help="running session, progress, speed, backups of every run")
+    st.set_defaults(func=cmd_status)
 
     stop = sub.add_parser("stop", help="ask a running session to checkpoint and exit")
     stop.set_defaults(func=cmd_stop)
@@ -375,3 +388,7 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> None:
     args = build_parser().parse_args(argv)
     args.func(args)
+
+
+if __name__ == "__main__":
+    main()

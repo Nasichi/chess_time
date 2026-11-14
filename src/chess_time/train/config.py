@@ -76,7 +76,8 @@ class LoopConfig:
     val_every: int = 2000
     val_batches: int = 50
     ckpt_every: int = 2000
-    keep_ckpts: int = 3
+    keep_ckpts: int = 3  # full checkpoints (with optimizer state) for resuming; older ones are deleted
+    snapshot_every: int = 10_000  # permanent model-only snapshots (never deleted); 0 = off
 
 
 @dataclass

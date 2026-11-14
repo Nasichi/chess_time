@@ -76,3 +76,23 @@ def test_parse_deadline():
     assert runner.parse_deadline(until="07:00", now=now) == now + 9 * 3600
     assert runner.parse_deadline(until="23:30", now=now) == now + 1.5 * 3600
     assert runner.parse_deadline(now=now) is None
+
+
+def test_status_lists_runs(tmp_path):
+    from chess_time.ops.runner import status
+
+    run = tmp_path / "a0"
+    (run / "snapshots").mkdir(parents=True)
+    (run / "snapshots" / "step-00010000.pt").touch()
+    state = {"step": 20_000, "total_steps": 80_000, "gpu_hours": 2.5}
+    (run / "state.json").write_text(json.dumps(state))
+    metrics = [
+        {"kind": "train", "step": 20_000, "positions": 20_480_000, "time": 0, "positions_per_s": 2560.0},
+        {"kind": "val", "step": 20_000, "positions": 51_200, "time": 0, "move_matching": 0.42},
+    ]
+    (run / "metrics.jsonl").write_text("".join(json.dumps(m) + "\n" for m in metrics))
+    text = status(tmp_path)
+    assert "a0: step 20,000/80,000 (25.0 %)" in text
+    assert (
+        "2,560 positions/s" in text and "~6.7 h left" in text and "0.4200" in text and "1 snapshot," in text
+    )

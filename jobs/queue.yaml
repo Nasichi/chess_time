@@ -1,9 +1,25 @@
-# GPU session queue. `chess-time run --hours 8` (or `--until 07:00`) works through the enabled
-# jobs, highest priority first; a job continues in later sessions until its total_steps or its
-# gpu_hours budget is used up.
+# GPU session queue. `chess-time run` works through the enabled jobs, highest priority first, until
+# `chess-time stop` (or --hours / --until); a job continues in later sessions until its total_steps
+# (or its optional gpu_hours budget) is reached.
 jobs:
   - id: a0_s5m
     config: configs/a0_s5m.yaml
     priority: 10
-    gpu_hours: 12
     enabled: true
+  - id: a0_s5m_seed1
+    config: configs/a0_s5m_seed1.yaml
+    priority: 9
+    enabled: true
+  # Stockfish arms: enable once data/labels/train_sf5k (and data/index/train_sf50m for A3) exist.
+  - id: a2_s5m
+    config: configs/a2_s5m.yaml
+    priority: 8
+    enabled: false
+  - id: a1_s5m
+    config: configs/a1_s5m.yaml
+    priority: 7
+    enabled: false
+  - id: a3_s5m
+    config: configs/a3_s5m.yaml
+    priority: 6
+    enabled: false
