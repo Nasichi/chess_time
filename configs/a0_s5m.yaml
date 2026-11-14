@@ -1,0 +1,33 @@
+# Arm A0 (human moves only), 5.6M-parameter Chessformer.
+# 130k steps x 1024 = ~133M positions, estimated at about one 8-hour GPU session
+# (replace the estimate with the Phase 0 benchmark).
+name: a0_s5m
+seed: 0
+device: cuda
+data:
+  train_index: data/index/train
+  val_index: data/index/val
+  batch_size: 1024
+  workers: 4
+model:
+  preset: s5m
+  overrides: {}
+optim:
+  lr: 3.0e-4
+  weight_decay: 0.01
+  betas: [0.9, 0.98]
+  warmup_steps: 2000
+  total_steps: 130000
+  min_lr_ratio: 0.1
+  grad_clip: 1.0
+loss:
+  value_weight: 0.1
+  rating_weight: false
+train:
+  amp: true
+  compile: false
+  log_every: 100
+  val_every: 2000
+  val_batches: 50
+  ckpt_every: 2000
+  keep_ckpts: 3

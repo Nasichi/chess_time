@@ -1,0 +1,24 @@
+# CPU smoke test of the full pipeline (no GPU). Uses the smoke indexes:
+#   chess-time data fetch --month 2026-10 --max-games 20000
+#   chess-time data index --months 2026-10 --out data/index/smoke
+#   chess-time data index --months 2026-10 --out data/index/smoke_val --no-balance --max-samples 4096 --seed 1
+name: tiny_cpu
+seed: 0
+device: cpu
+data:
+  train_index: data/index/smoke
+  val_index: data/index/smoke_val
+  batch_size: 256
+  workers: 2
+model:
+  preset: tiny
+optim:
+  lr: 1.0e-3
+  warmup_steps: 50
+  total_steps: 400
+train:
+  amp: false
+  log_every: 20
+  val_every: 100
+  val_batches: 8
+  ckpt_every: 100
