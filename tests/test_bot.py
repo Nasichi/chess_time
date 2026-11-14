@@ -56,8 +56,12 @@ def test_run_bot_checks(tmp_path, monkeypatch):
     with pytest.raises(SystemExit, match="token"):
         run_bot(BotConfig(out_dir=tmp_path))
     monkeypatch.setenv("LICHESS_BOT_TOKEN", "x")
-    with pytest.raises(SystemExit, match="no such run"):
+    with pytest.raises(SystemExit, match="no checkpoint yet"):
         run_bot(BotConfig(checkpoint=str(tmp_path / "nope"), out_dir=tmp_path))
+    (tmp_path / "run" / "checkpoints").mkdir(parents=True)
+    with pytest.raises(SystemExit, match="no checkpoint yet"):  # run started, nothing saved yet
+        run_bot(BotConfig(checkpoint=str(tmp_path / "run"), out_dir=tmp_path))
+    assert bot.has_checkpoint(str(Path(__file__)))  # a file counts
 
 
 @pytest.mark.skipif(not (bot.LICHESS_BOT / ".venv").exists(), reason="run scripts/fetch_tools.sh first")

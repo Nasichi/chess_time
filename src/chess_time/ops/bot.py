@@ -103,6 +103,14 @@ def lichess_bot_config(cfg: BotConfig) -> dict:
     }
 
 
+def has_checkpoint(path: str) -> bool:
+    """A checkpoint file, or a run directory that already has one (each game loads the newest)."""
+    p = Path(path) if Path(path).is_absolute() else REPO / path
+    if p.is_file():
+        return True
+    return any((d / "latest").exists() for d in (p / "checkpoints", p))
+
+
 def read_token() -> str | None:
     token = os.environ.get("LICHESS_BOT_TOKEN")
     if token:
@@ -128,9 +136,10 @@ def run_bot(cfg: BotConfig, upgrade: bool = False, log=print) -> int:
     token = read_token()
     if token is None:
         raise SystemExit(f"No Lichess token: set LICHESS_BOT_TOKEN or write it to {TOKEN_FILE} (chmod 600).")
-    checkpoint = Path(cfg.checkpoint)
-    if not upgrade and not (checkpoint if checkpoint.is_absolute() else REPO / checkpoint).exists():
-        raise SystemExit(f"{cfg.checkpoint}: no such run or checkpoint")
+    if not upgrade and not has_checkpoint(cfg.checkpoint):
+        raise SystemExit(
+            f"{cfg.checkpoint}: no checkpoint yet (a training run writes its first one at step 2,000)"
+        )
     config = write_config(cfg)
     logfile = cfg.out_dir / f"lichess-bot-{datetime.now():%Y%m%d-%H%M%S}.log"
     cmd = [

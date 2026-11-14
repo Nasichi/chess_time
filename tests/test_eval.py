@@ -26,9 +26,9 @@ TOOLS = Path(__file__).parents[1] / "tools"
 
 
 def test_engine_specs():
-    ours = parse_spec("run=runs/a0_s5m Nodes=800 name=a0")
+    ours = parse_spec("run=runs/no_such_run Nodes=800 name=a0")  # existing paths become absolute
     assert ours.name == "a0" and ours.cmd == "scripts/uci.sh"
-    assert ours.args == ["--checkpoint", "runs/a0_s5m", "--device", "cpu"]
+    assert ours.args == ["--checkpoint", "runs/no_such_run", "--device", "cpu"]
     assert ours.options == {"Nodes": "800", "Threads": "1"}
 
     sf = parse_spec("stockfish UCI_Elo=1500 tc=60+1")
