@@ -23,6 +23,7 @@ dependencies = [
 
 [project.scripts]
 chess-time = "chess_time.ops.cli:main"
+chess-time-uci = "chess_time.engine.uci:main"
 
 [dependency-groups]
 dev = ["pytest>=8.0", "ruff>=0.8"]

@@ -107,6 +107,35 @@ def cmd_bench_loader(args: argparse.Namespace) -> None:
     print(json.dumps(bench_loader(args.index, args.batch_size, args.workers, args.batches), indent=1))
 
 
+def cmd_play(args: argparse.Namespace) -> None:
+    import os
+    import random
+
+    if args.device == "cpu":
+        os.environ["HIP_VISIBLE_DEVICES"] = ""  # before torch is imported (ROCm rejects "-1")
+        os.environ["CUDA_VISIBLE_DEVICES"] = ""
+    import chess
+
+    from chess_time.engine.net import Net
+    from chess_time.engine.play import parse_tc, play
+    from chess_time.engine.player import Player, PlayerConfig
+
+    cfg = PlayerConfig(
+        limit_strength=args.elo is not None,
+        elo=args.elo or 1500,
+        opponent_elo=args.my_elo,
+        temperature=args.temperature,
+        nodes=args.nodes,
+    )
+    color = args.color if args.color != "random" else random.choice(["white", "black"])
+    human = chess.WHITE if color == "white" else chess.BLACK
+    try:
+        net = Net(args.run, args.device)
+    except FileNotFoundError as e:
+        raise SystemExit(f"{e}\nTrain a model first, or point --run at one (e.g. runs/tiny_cpu).") from None
+    play(Player(net, cfg), human, parse_tc(args.tc))
+
+
 def _add_deadline_args(parser: argparse.ArgumentParser) -> None:
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--hours", type=float, help="stop after this many hours")
@@ -189,6 +218,19 @@ def build_parser() -> argparse.ArgumentParser:
     bg.add_argument("--quick", action="store_true", help="tiny sizes (smoke test, works on CPU)")
     bg.add_argument("--out", type=Path, default=Path("runs/bench"))
     bg.set_defaults(func=cmd_bench_gpu)
+
+    pl = sub.add_parser("play", help="play against a checkpoint in the terminal")
+    pl.add_argument("--run", default="runs/a0_s5m", help="run directory or checkpoint file")
+    pl.add_argument("--color", choices=["white", "black", "random"], default="white")
+    pl.add_argument("--elo", type=int, help="TargetElo mode at this rating (default: Strength mode)")
+    pl.add_argument("--my-elo", type=int, help="your rating, used as opponent conditioning in TargetElo mode")
+    pl.add_argument("--tc", help="time control in minutes+seconds, e.g. 3+2 (default: no clock)")
+    pl.add_argument("--nodes", type=int, default=0, help="search nodes per move (0 = policy only)")
+    pl.add_argument(
+        "--temperature", type=float, help="sampling temperature (default: 0 Strength, 1 TargetElo)"
+    )
+    pl.add_argument("--device", default="cpu", help="cpu (default; hides the GPU) or cuda")
+    pl.set_defaults(func=cmd_play)
 
     lb = sub.add_parser("label", help="Stockfish labels for the first N positions of an index (CPU)")
     lb.add_argument("--index", type=Path, required=True)
