@@ -136,6 +136,59 @@ def cmd_play(args: argparse.Namespace) -> None:
     play(Player(net, cfg), human, parse_tc(args.tc))
 
 
+def cmd_book(args: argparse.Namespace) -> None:
+    from chess_time.eval.book import BookConfig, build_book
+
+    cfg = BookConfig(n=args.n, min_elo=args.min_elo, max_cp=args.max_cp, seed=args.seed)
+    build_book(args.packed, args.months, args.out, cfg)
+
+
+def _match_config(args: argparse.Namespace):
+    from chess_time.eval.match import MatchConfig
+
+    return MatchConfig(
+        games=args.games,
+        tc=None if args.nodes and not args.tc else (args.tc or "10+0.1"),
+        nodes=args.nodes,
+        concurrency=args.concurrency,
+        book=None if args.book == "none" else args.book,
+        seed=args.seed,
+        sprt=tuple(args.sprt) if getattr(args, "sprt", None) else None,
+    )
+
+
+def cmd_match(args: argparse.Namespace) -> None:
+    from datetime import datetime
+
+    from chess_time.eval.match import parse_spec, run_match
+
+    a, b = parse_spec(args.a), parse_spec(args.b)
+    out = args.out or Path("runs/matches") / f"{datetime.now():%Y%m%d-%H%M%S}-{a.name}-vs-{b.name}"
+    run_match(a, b, _match_config(args), out)
+
+
+def cmd_ladder(args: argparse.Namespace) -> None:
+    from datetime import datetime
+
+    from chess_time.eval.match import parse_spec, run_ladder
+
+    engine = parse_spec(args.engine)
+    out = args.out or Path("runs/ladder") / f"{datetime.now():%Y%m%d-%H%M%S}-{engine.name}"
+    run_ladder(engine, args.elos, _match_config(args), out)
+
+
+def _add_match_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--games", type=int, default=100, help="games (each opening twice, colours swapped)")
+    parser.add_argument(
+        "--tc", help="clock per engine, fastchess format, e.g. 10+0.1 or 180+2 (default 10+0.1)"
+    )
+    parser.add_argument("--nodes", type=int, help="fixed nodes per move instead of a clock")
+    parser.add_argument("--concurrency", type=int, default=4)
+    parser.add_argument("--book", default="data/books/val.epd", help="EPD opening book, or 'none'")
+    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--out", type=Path, help="output directory (default under runs/)")
+
+
 def _add_deadline_args(parser: argparse.ArgumentParser) -> None:
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--hours", type=float, help="stop after this many hours")
@@ -231,6 +284,29 @@ def build_parser() -> argparse.ArgumentParser:
     )
     pl.add_argument("--device", default="cpu", help="cpu (default; hides the GPU) or cuda")
     pl.set_defaults(func=cmd_play)
+
+    bk = sub.add_parser("book", help="opening book (EPD) from packed human games")
+    bk.add_argument("--months", nargs="+", required=True)
+    bk.add_argument("--out", type=Path, default=Path("data/books/val.epd"))
+    bk.add_argument("--packed", type=Path, default=DATA_ROOT)
+    bk.add_argument("--n", type=int, default=1000)
+    bk.add_argument("--min-elo", type=int, default=2000, help="minimum average rating of the source game")
+    bk.add_argument("--max-cp", type=int, help="keep positions within ±cp by Stockfish (default: no check)")
+    bk.add_argument("--seed", type=int, default=0)
+    bk.set_defaults(func=cmd_book)
+
+    mt = sub.add_parser("match", help="engine match with fastchess (CPU-heavy; see eval/match.py for specs)")
+    mt.add_argument("--a", required=True, help='engine spec, e.g. "run=runs/a0_s5m Nodes=800"')
+    mt.add_argument("--b", required=True, help='engine spec, e.g. "stockfish UCI_Elo=1500"')
+    mt.add_argument("--sprt", type=float, nargs=2, metavar=("ELO0", "ELO1"), help="stop early by SPRT")
+    _add_match_args(mt)
+    mt.set_defaults(func=cmd_match)
+
+    ld = sub.add_parser("ladder", help="rating on the Stockfish UCI_Elo scale (CPU-heavy)")
+    ld.add_argument("--engine", required=True, help='engine spec, e.g. "run=runs/a0_s5m"')
+    ld.add_argument("--elos", type=int, nargs="+", default=[1320, 1600, 1900, 2200, 2500])
+    _add_match_args(ld)
+    ld.set_defaults(func=cmd_ladder)
 
     lb = sub.add_parser("label", help="Stockfish labels for the first N positions of an index (CPU)")
     lb.add_argument("--index", type=Path, required=True)

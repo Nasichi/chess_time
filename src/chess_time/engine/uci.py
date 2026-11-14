@@ -11,6 +11,7 @@ Used by chess GUIs (via scripts/uci.sh), fastchess and lichess-bot. Options:
     Temperature                 sampling temperature in percent (-1 = mode default)
     MoveOverhead                milliseconds kept in reserve for network lag
     StrengthElo                 rating conditioning in Strength mode
+    Threads                     CPU threads for the network (0 = torch default)
     Checkpoint                  run directory or checkpoint file
 
 The network loads on the first `isready` or `go`. With `--device cpu` (the default) the GPU is hidden
@@ -65,6 +66,7 @@ OPTIONS = [
     Option("Temperature", "spin", -1, -1, 300),
     Option("MoveOverhead", "spin", 300, 0, 5000),
     Option("StrengthElo", "spin", 2800, 400, 5000),
+    Option("Threads", "spin", 0, 0, 64),
     Option("Checkpoint", "string", DEFAULT_CHECKPOINT),
 ]
 
@@ -115,10 +117,17 @@ def parse_position(tokens: list[str]) -> chess.Board:
 
 
 class UciEngine:
-    def __init__(self, checkpoint: str = DEFAULT_CHECKPOINT, device: str = "cpu", out: TextIO = sys.stdout):
+    def __init__(
+        self,
+        checkpoint: str = DEFAULT_CHECKPOINT,
+        device: str = "cpu",
+        out: TextIO = sys.stdout,
+        threads: int = 0,
+    ):
         self.device, self.out = device, out
         self.values = {o.name: o.default for o in OPTIONS}
         self.values["Checkpoint"] = checkpoint
+        self.values["Threads"] = threads
         self.board = chess.Board()
         self.player = None
         self._loaded_checkpoint = None
@@ -139,6 +148,10 @@ class UciEngine:
         from chess_time.search.timeman import TimeConfig
 
         v = self.values
+        if v["Threads"] > 0:
+            import torch
+
+            torch.set_num_threads(v["Threads"])
         if self.player is None or self._loaded_checkpoint != v["Checkpoint"]:
             net = Net(v["Checkpoint"], self.device)
             self.player, self._loaded_checkpoint = Player(net), v["Checkpoint"]
@@ -262,11 +275,14 @@ def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(prog="chess-time-uci", description="chess_time UCI engine")
     parser.add_argument("--checkpoint", default=os.environ.get("CHESS_TIME_CHECKPOINT", DEFAULT_CHECKPOINT))
     parser.add_argument("--device", default="cpu", help="cpu (default; hides the GPU) or cuda")
+    parser.add_argument(
+        "--threads", type=int, default=0, help="CPU threads for the network (0 = torch default)"
+    )
     args = parser.parse_args(argv)
     if args.device == "cpu":
         os.environ["HIP_VISIBLE_DEVICES"] = ""  # before torch is imported (ROCm rejects "-1")
         os.environ["CUDA_VISIBLE_DEVICES"] = ""
-    engine = UciEngine(args.checkpoint, args.device)
+    engine = UciEngine(args.checkpoint, args.device, threads=args.threads)
     for line in sys.stdin:
         if not engine.handle(line.strip()):
             break
