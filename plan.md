@@ -13,6 +13,8 @@
 | D8 | Scheduling | **No automatic scheduling.** You start every GPU job, CPU-heavy job and bot session yourself (§3). |
 | D9 | Lichess accounts | **One bot account.** Rated games are played in Strength mode; TargetElo mode plays casual games only (§12). |
 | D10 | Time control | **3-minute blitz: 3+0, and 3+2 with increment.** This drives the data focus, search budget and time management. |
+| D11 | Playing it yourself | **Locally**, in the terminal or any chess GUI (via UCI), on the CPU when the GPU is busy; and **on Lichess**, by challenging the bot account from your personal account (§12). |
+| D12 | Material-reward RL | **Optional research track for later** (S2, RQ6): reinforcement learning where capturing a piece earns its value and losing one costs it, using the usual piece values (P 1, N 3, B 3, R 5, Q 9; losing the queen = −9). Compared against a win/loss-only reward (§9). |
 
 ---
 
@@ -21,7 +23,7 @@ Train a chess neural network in this repo and run it as a bot on Lichess. Streng
 
 - **Base technique:** imitation learning on human Lichess games (supervised).
 - **Research add-ons:** Stockfish supervision, evolutionary algorithms, and self-play reinforcement learning, each measured against a baseline at the same compute.
-- **Deliverable:** a UCI engine (`uv run chess-time-uci`) with two modes, `Strength` and `Human`/`TargetElo`, connected to Lichess through `lichess-bot`.
+- **Deliverable:** a UCI engine (`uv run chess-time-uci`) with two modes, `Strength` and `Human`/`TargetElo`, connected to Lichess through `lichess-bot`, and playable locally in the terminal (`chess-time play`) or in any chess GUI (§12).
 
 ### Research questions
 - **RQ1 (Stockfish signal):** How much does Stockfish supervision improve strength, and what does it cost in human-likeness and Elo calibration? How does that depend on how many positions carry Stockfish labels?
@@ -29,6 +31,7 @@ Train a chess neural network in this repo and run it as a bot on Lichess. Streng
 - **RQ3 (Self-play):** Does low-budget self-play RL (Gumbel-AlphaZero-style expert iteration) improve the imitation model within a few GPU sessions? Does the answer change if the starting model was trained with Stockfish signal?
 - **RQ4 (Human-likeness):** Do these methods preserve human-likeness and Elo calibration? Does anchoring to the human policy (a KL penalty) keep it while still gaining strength?
 - **RQ5 (optional):** Can evolutionary tuning calibrate the target-Elo mode, i.e. make the measured strength match the requested Elo?
+- **RQ6 (optional, later; material reward):** Does a dense reward for winning material (P 1, N 3, B 3, R 5, Q 9) make self-play RL learn faster than a win/loss-only reward at equal GPU-hours? How does it change the playing style (greed, blunders, human-likeness)? Does potential-based reward shaping avoid the "materialist" failure mode?
 
 ### Success criteria (first pass; to be calibrated once real numbers exist)
 | Milestone | Metric | Target |
@@ -125,9 +128,9 @@ Assumptions: an 8-hour session, and about 6 × params × 64 tokens FLOPs per tra
                                                               │
                ┌──────────────────────┬───────────────────────┼────────────────────────┐
                ▼                      ▼                       ▼                        ▼
-       continue supervised     ES fine-tuning (E2)      self-play RL (S1)        SPSA/CMA-ES (E1)
-       (control)               league, batched GPU      Gumbel expert iter.,     search and calibration
-                               games                    optional KL anchor       parameters
+       continue supervised     ES fine-tuning (E2)      self-play RL             SPSA/CMA-ES (E1)
+       (control)               league, batched GPU      S1 Gumbel expert iter.   search and calibration
+                               games                    S2 PPO, material reward  parameters
                └──────────────────────┴───────────┬───────────┴────────────────────────┘
                                                   ▼
           UCI engine (net + Rust MCTS), modes Strength | TargetElo  ──►  fastchess / SPRT  ──►  lichess-bot
@@ -257,7 +260,35 @@ All arms use the same architecture, the same positions, the same number of steps
   - mix in about 20–50 % human positions so the model doesn't forget human play
 - **KL anchor (RQ4):** blend the policy target with π_SL at the target Elo, piKL-style, with weight λ. Sweep λ ∈ {0, small, large}.
 - **Optional variant:** search-contempt instead of PUCT for generating games.
-- **Infrastructure:** a Rust game farm runs hundreds of games in parallel and exposes batched positions to Python, which runs the PyTorch forward pass and hands back policy and value. ES and E1 reuse the same farm.
+- **Infrastructure:** a Rust game farm runs hundreds of games in parallel and exposes batched positions to Python, which runs the PyTorch forward pass and hands back policy and value. ES, E1 and S2 reuse the same farm.
+
+### S2. (Optional, later) Policy-gradient RL with a material reward (RQ6)
+The idea is to reward the network for winning material, using the piece values taught to beginners. Material is the oldest evaluation heuristic in computer chess (Shannon 1950 used exactly these values). It gives feedback on many moves instead of one result per game, and it needs no Stockfish, so S2 counts as Stockfish-free (§5).
+
+- **Piece values:** configurable, default P = 1, N = 3, B = 3, R = 5, Q = 9. The king has no value; checkmate is handled by the game result. Variant: the values implied by AlphaZero's play (P 1, N 3.05, B 3.33, R 5.63, Q 9.5; Tomašev et al. 2020).
+- **Reward:** capturing a piece earns its value, losing one costs its value (losing the queen = −9), and a promotion counts as gaining a queen for a pawn (+8). In other words, the reward is the change in material balance (our material − their material).
+- **One RL step** is our move plus the opponent's reply, so a capture that is immediately recaptured nets out to zero (e.g. N takes B, pawn takes N: +3 − 3 = 0).
+- **Variants** (in pawn units, from the learner's side):
+
+| Variant | Reward per step | At game end | Expected behaviour |
+|---|---|---|---|
+| **R0** result only (control) | 0 | win +1, draw 0, loss −1 | Sparse. Same algorithm and budget as R1–R2, so it isolates the effect of the material reward. |
+| **R1** material | change in material balance, both sides counted | win +W, loss −W | The return is the material gained over the whole game + W × result. **W = 0 is the pure material version**: it gets nothing for checkmate, so it will likely grab material and not convert. With W ≥ 40 a win is worth more than any material swing (39 per side). Sweep W ∈ {0, 40}. |
+| **R2** shaped result | R0 + β·(γ·Φ(s′) − Φ(s)), Φ = material balance, Φ = 0 at game end | as R0 | The same material reward, written as potential-based shaping (Ng et al. 1999): provably the same best policy as R0, so material only gives earlier feedback and can't make winning less attractive. β converts pawns to result units (e.g. 0.1). Variant: anneal β to 0. |
+
+- **Algorithm:** PPO with a clipped objective, **policy only, without search**, on the batched game farm, so games are cheap (the same order as E2: thousands of games per minute).
+  - Start from θ_A0 (later the best "+SF" checkpoint). Add a scalar value head that predicts the return under the chosen reward (the WDL head predicts only the result). Warm it up for a few hundred updates with the policy frozen.
+  - Advantages via GAE (γ ≈ 0.99, λ ≈ 0.95). Each side's moves form its own trajectory; the opponent is part of the environment.
+  - Opponents: mostly self-play, plus a share of frozen earlier checkpoints and θ_start (the E2 league) to avoid strategy cycles.
+  - Stability: a KL penalty towards π_SL (the RQ4 anchor, same λ sweep), an entropy bonus, and optionally the supervised loss on human positions mixed in.
+  - Games start from the opening suite and are capped at ~300 plies; a truncated game bootstraps from the value head. Repetition, the 50-move rule and insufficient material are draws.
+  - Material is counted straight from the packed boards (piece nibbles × values), so rewards need no extra engine calls.
+- **Metrics:** the fair-comparison protocol above, plus style measurements. Stockfish may be used here because it only measures:
+  - hanging pieces: how often a move leaves material en prise. This is the hoped-for gain, especially at low conditioning ratings.
+  - greed: how often it takes material that Stockfish says loses ("poisoned" captures), and how often it declines sound sacrifices
+  - conversion: how often it wins positions that Stockfish rates as won
+  - puzzle accuracy, game length, draw rate, human move-matching, KL from θ_A0
+- **Hypotheses:** R1 and R2 improve faster than R0 early on (fewer blunders). R1 with W = 0 plateaus as a materialist; W = 40 helps. R2 keeps improving because its best policy is R0's.
 
 ### E3. (Optional) GA-evolved hand-crafted evaluation
 - A tiny alpha-beta engine whose evaluation weights are evolved using imitation as fitness (David et al. 2014). Educational, and an extra sparring partner.
@@ -267,6 +298,7 @@ All arms use the same architecture, the same positions, the same number of steps
 2. Repeat the winner(s) from the best "+SF" checkpoint, to see how the improvement method interacts with Stockfish signal.
 3. Sweep the KL anchor λ to trace the trade-off between strength and human-likeness.
 4. ES variants (layer subsets, population size) only if step 1 shows signs of life.
+5. (Optional, later) S2: R0 vs R1 (W = 0 and 40) vs R2 from θ_A0, at equal budget.
 
 ---
 
@@ -313,6 +345,15 @@ All arms use the same architecture, the same positions, the same number of steps
 5. **Rules:** no UltraBullet, no lobby or pools, no regular tournaments (bot-only events exist). Rated games against humans move ratings by half the usual amount.
 6. **Hosting.** On this PC, started by you (`uv run chess-time bot`). It uses the GPU when no training session is running, and the CPU-only fallback otherwise. At 3+0, measure lag and set `move_overhead` before playing rated games.
 
+### Playing against it yourself
+Everything goes through the UCI engine (§10), so the same checkpoints and modes are available everywhere. Local play needs no Lichess account and no GPU: policy-only play with a 5M model is fast enough on the CPU, so you can play during the day while the GPU is busy.
+
+| Where | How | Notes |
+|---|---|---|
+| Terminal | `uv run chess-time play --run runs/a0_s5m --elo 1500 --color white --tc 3+2` | Text board, moves typed in SAN or UCI. The first thing built in Phase 4. Works with any checkpoint, policy-only at first. |
+| Chess GUI (e.g. En Croissant, Cute Chess) | Register `scripts/uci.sh` as a UCI engine, then play it like any engine. `Mode`, `TargetElo` and `Nodes` appear as engine options. | Real board, clocks, takebacks and analysis. The GUI needs a single executable; `uci.sh` changes into the repo and starts `.venv/bin/chess-time-uci`, which keeps stdout clean for UCI. |
+| Lichess | Start the bot (`uv run chess-time bot`). From your personal account, open the bot's profile and use "Challenge to a game": pick time control, colour, and casual. | Only while the bot runs on this PC. The challenge filter (step 3) must allow what you pick, so widen it for that session if needed. Casual keeps both ratings untouched. The games are saved on Lichess with its analysis board. |
+
 ## 13. Repository layout
 ```
 chess_time/
@@ -324,12 +365,13 @@ chess_time/
     train/     supervised loop, arm configs, checkpoint/resume
     search/    Python wrapper around the Rust MCTS, time manager
     evo/       es.py (low-rank ES, league), tune.py (SPSA / CMA-ES), optional ga_eval.py
-    selfplay/  Gumbel expert iteration, replay buffer, KL anchor
-    engine/    uci.py (Strength / TargetElo modes)
+    selfplay/  Gumbel expert iteration, PPO with material rewards (S2), replay buffer, KL anchor
+    engine/    uci.py (Strength / TargetElo modes), play.py (terminal play)
     eval/      move_matching.py, puzzles.py, match.py (fastchess + SPRT), calibration.py
     ops/       session runner (--hours / --until, graceful stop), session report, bot launcher
   configs/     one YAML per experiment / arm
   jobs/        queue.yaml
+  scripts/     fetch_tools.sh, uci.sh (UCI launcher for chess GUIs)
   tests/       move encoding round-trips, board flip, legality masking, MCTS sanity checks, exact-resume test
   data/ runs/  git-ignored
 ```
@@ -344,9 +386,10 @@ See `pyproject.toml`: torch from the PyTorch `rocm10.0` index (gfx1030 libraries
 | **1. Data** | Rust PGN packer, ply shards, loader (**code done**; loader ~1.9M positions/s on CPU). Remaining: fetch the months, Stockfish labelling of the 50M subset | 0 (CPU) | ≥100M positions packed; loader faster than training; labels done |
 | **2. Ops** | Job queue, session runner with stop and exact resume, session report (**done**; resume is bit-identical on CPU in tests) | 0 | A run killed and resumed matches an uninterrupted run (up to floating-point non-determinism) |
 | **3. Baseline A0** | 5M Chessformer, human only | 1–2 | ≥50 % move-matching |
-| **4. Engine and bot** | UCI wrapper, Rust MCTS, fastchess harness, Stockfish ladder, time management, bot online at 3+0 / 3+2 | 1 (evaluation) | Ladder Elo known for A0 policy-only and with MCTS |
+| **4. Engine and bot** | Policy-only UCI wrapper and `chess-time play` first (usable on the CPU), then Rust MCTS, fastchess harness, Stockfish ladder, time management, bot online at 3+0 / 3+2 | 1 (evaluation) | Ladder Elo known for A0 policy-only and with MCTS |
 | **5. RQ1 ablation** | Arms A1–A3, seeds, label-budget sweep | ~6–10 | RQ1 write-up |
 | **6. RQ2/RQ3** | Rust game farm; continued-supervised vs ES vs self-play, from A0 and then from the best SF arm | ~12–18 | RQ2/RQ3 write-up |
+| **6b. RQ6 (optional)** | S2: PPO with material rewards R0–R2 on the Phase 6 game farm | ~4–8 | RQ6 write-up |
 | **7. RQ4/RQ5 + TargetElo** | KL-anchor sweep, calibration table, E1 tuning | ~4–6 | Calibration error ≤100 Elo (proxies 1–2) |
 | **8. Scale-up** | Winning recipe at 23M parameters | ~10–30 | Strength-mode Elo above every ablation-scale model |
 
@@ -360,6 +403,7 @@ All earlier questions are answered (§0). One action item for you:
 - **Confounds in the comparisons:** unequal compute, too few seeds, evaluation noise. Mitigation: GPU-hour accounting, a supervised-training control arm, fixed node counts and openings, SPRT, and repeating close calls with more seeds.
 - **Self-play or ES can wipe out human-likeness** (catastrophic forgetting). Mitigation: mix in human data, the KL anchor, and tracking move-matching as a metric throughout.
 - **ES fitness is noisy and sample-inefficient**, so it may lose clearly. That is still a valid RQ2 answer; report it.
+- **A material reward teaches greed** (reward hacking: grabbing poisoned pawns, avoiding sacrifices, not converting won positions). Mitigation: a result reward on top (W), potential-based shaping (R2), the KL anchor, and measuring greed explicitly. A greedy bot is still a valid RQ6 result.
 - **Evaluation eats the training budget.** Mitigation: a fixed evaluation slot in each session, and fixed-node matches (rather than clock matches) for research.
 - **Lag and time losses at 3+0.** Mitigation: `move_overhead`, panic thresholds in time management, and measuring the engine's own response time before playing rated games.
 - **Data limited by CPU and disk.** Mitigation: Rust packer, header-only filtering, packed ply storage, GPU featurization.
@@ -387,6 +431,11 @@ All earlier questions are answered (§0). One action item for you:
 - Evolution Strategies at Scale, LLM fine-tuning: [arXiv 2509.24372](https://arxiv.org/abs/2509.24372)
 - Salimans et al., Evolution Strategies as a Scalable Alternative to RL: [arXiv 1703.03864](https://arxiv.org/abs/1703.03864)
 - David, van den Herik, Koppel, Netanyahu, *Genetic Algorithms for Evolving Computer Chess Programs*, IEEE TEC 2014
+- Shannon, *Programming a Computer for Playing Chess*, Philosophical Magazine 1950 (piece values 1/3/3/5/9)
+- Tomašev, Paquet, Hassabis, Kramnik, Assessing Game Balance with AlphaZero (piece values from AlphaZero games): [arXiv 2009.04374](https://arxiv.org/abs/2009.04374)
+- Ng, Harada, Russell, *Policy Invariance under Reward Transformations: Theory and Application to Reward Shaping*, ICML 1999
+- PPO: [arXiv 1707.06347](https://arxiv.org/abs/1707.06347); GAE: [arXiv 1506.02438](https://arxiv.org/abs/1506.02438)
+- Chess GUIs for local play: [En Croissant](https://github.com/franciscoBSalgueiro/en-croissant), [Cute Chess](https://github.com/cutechess/cutechess)
 - Stockfish SPSA tuner: [zamar/spsa](https://github.com/zamar/spsa); fastchess: [Disservin/fastchess](https://github.com/Disservin/fastchess)
 - Data: [Lichess games (HF mirror, ends 2025-09)](https://huggingface.co/datasets/Lichess/standard-chess-games), [Lichess evaluations (HF)](https://huggingface.co/datasets/Lichess/chess-position-evaluations), [database.lichess.org](https://database.lichess.org)
 - Lichess bots: [lichess-bot](https://github.com/lichess-bot-devs/lichess-bot), [Welcome Lichess Bots](https://lichess.org/blog/WvDNticAAMu_mHKP/welcome-lichess-bots)
