@@ -1,19 +1,22 @@
 """Move choice in the two modes (plan.md §10).
 
-Strength:  rating conditioning at `strength_elo` for both sides, best move (temperature 0).
+Strength:  rating conditioning at `strength_elo` for both sides, MCTS within the time budget,
+           most-visited move (temperature 0).
 TargetElo: conditioning at the target Elo (opponent: their real rating when known), moves sampled
            at temperature 1, no search unless `nodes` is set. A calibration table (RQ5) will map
            the requested Elo to these settings; until it exists the target is used as is.
 """
 
 import threading
+from collections.abc import Callable
 from dataclasses import dataclass
 
 import chess
 import numpy as np
 
 from chess_time.engine.net import HUMAN, Net, legal_actions
-from chess_time.search.timeman import Limits, TimeConfig
+from chess_time.search.mcts import Searcher, SearchResult
+from chess_time.search.timeman import Limits, TimeConfig, budget
 
 
 @dataclass
@@ -23,7 +26,7 @@ class PlayerConfig:
     opponent_elo: int | None = None  # from UCI_Opponent; defaults to the own conditioning rating
     strength_elo: int = 2800  # conditioning for both sides in Strength mode
     temperature: float | None = None  # None: 0 in Strength mode, 1 in TargetElo mode
-    nodes: int = 0  # fixed search nodes per move; 0 = policy only
+    nodes: int = 0  # fixed search nodes per move; 0 = by time (Strength) or policy only (TargetElo)
     seed: int | None = None
 
     @property
@@ -37,6 +40,7 @@ class Choice:
     wdl: tuple[float, float, float]  # side to move's view
     nodes: int
     pv: list[chess.Move]
+    seconds: float = 0.0
 
     @property
     def value(self) -> float:
@@ -54,6 +58,7 @@ class Player:
         self.cfg = cfg or PlayerConfig()
         self.time_cfg = time_cfg or TimeConfig()
         self.rng = np.random.default_rng(self.cfg.seed)
+        self.searcher = Searcher(net)
 
     def ratings(self) -> tuple[int, int]:
         c = self.cfg
@@ -80,11 +85,46 @@ class Player:
         p = probs ** (1.0 / t)
         return int(self.rng.choice(len(p), p=p / p.sum()))
 
+    def search_limits(self, limits: Limits, turn: chess.Color) -> tuple[float | None, int | None] | None:
+        """(time_ms, max_nodes) for a search, or None to play from the policy alone."""
+        b = budget(limits, turn, self.time_cfg)
+        if b.policy_only:
+            return None
+        nodes = limits.nodes or self.cfg.nodes or None
+        if nodes is None and self.cfg.limit_strength:
+            return None  # TargetElo: no search unless asked for
+        if b.max_nodes is not None:
+            nodes = min(nodes or b.max_nodes, b.max_nodes)
+        if nodes is not None and nodes <= 1:
+            return None
+        return b.time_ms, nodes
+
     def choose(
-        self, board: chess.Board, limits: Limits | None = None, stop: threading.Event | None = None
+        self,
+        board: chess.Board,
+        limits: Limits | None = None,
+        stop: threading.Event | None = None,
+        on_info: Callable[[Choice], None] | None = None,
     ) -> Choice:
-        if not any(board.legal_moves):
+        legal = list(board.legal_moves)
+        if not legal:
             raise ValueError(f"no legal moves in {board.fen()}")
-        moves, probs, wdl = self.policy(board)
-        move = moves[self.pick(probs)]
-        return Choice(move, tuple(float(x) for x in wdl), 1, [move])
+        plan = self.search_limits(limits or Limits(), board.turn)
+        if plan is None or len(legal) == 1:
+            moves, probs, wdl = self.policy(board)
+            move = moves[self.pick(probs)]
+            return Choice(move, tuple(float(x) for x in wdl), 1, [move])
+
+        def report(r: SearchResult) -> None:
+            on_info(Choice(r.move, r.wdl, r.nodes, r.pv, r.seconds))
+
+        time_ms, nodes = plan
+        own, opp = self.ratings()
+        result = self.searcher.search(board, own, opp, time_ms, nodes, stop, report if on_info else None)
+        move = result.move
+        if self.temperature() > 0:
+            moves = [m for m, n, _, _ in result.visits if n > 0]
+            visits = np.array([n for _, n, _, _ in result.visits if n > 0], dtype=np.float64)
+            move = moves[self.pick(visits / visits.sum())]
+        pv = result.pv if result.pv and result.pv[0] == move else [move]
+        return Choice(move, result.wdl, result.nodes, pv, result.seconds)

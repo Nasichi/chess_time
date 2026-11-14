@@ -73,7 +73,7 @@ def test_net_loads_run_dir_and_evaluates(net, run_dir):
 
 def test_player_modes(net):
     board = chess.Board()
-    strength = Player(net, PlayerConfig())
+    strength = Player(net, PlayerConfig(nodes=1))  # policy only
     assert strength.ratings() == (2800, 2800) and strength.temperature() == 0
     first = strength.choose(board).move
     assert all(strength.choose(board).move == first for _ in range(3))  # argmax: deterministic
@@ -162,8 +162,18 @@ def test_uci_with_python_chess(run_dir):
             board.push(result.move)
         info = engine.analyse(board, chess.engine.Limit(time=0.2))
         assert info["score"].relative is not None and "wdl" in info
-        with engine.analysis(board) as analysis:  # go infinite + stop
+        with engine.analysis(board) as analysis:  # go infinite + stop (policy only)
             next(iter(analysis))
+            analysis.stop()
+            assert analysis.wait().move in board.legal_moves
+
+        engine.configure({"UCI_LimitStrength": False})  # Strength mode searches
+        info = engine.analyse(board, chess.engine.Limit(nodes=40))
+        assert info["nodes"] >= 40 and info["pv"][0] in board.legal_moves
+        with engine.analysis(board) as analysis:
+            for info in analysis:
+                if info.get("nodes", 0) > 0:
+                    break
             analysis.stop()
             assert analysis.wait().move in board.legal_moves
     finally:
@@ -178,7 +188,7 @@ def scripted(lines):
 def test_play_resign_and_undo(net, tmp_path):
     out = []
     result, path = play(
-        Player(net),
+        Player(net, PlayerConfig(nodes=1)),
         chess.WHITE,
         read=scripted(["help", "xyz", "e4", "undo", "d4", "Nf3", "resign"]),
         write=out.append,
@@ -201,7 +211,7 @@ def test_play_flags_on_time(net, tmp_path):
         return next(moves)
 
     result, path = play(
-        Player(net),
+        Player(net, PlayerConfig(nodes=1)),
         chess.BLACK,
         tc=parse_tc("3+0"),
         read=slow_human,

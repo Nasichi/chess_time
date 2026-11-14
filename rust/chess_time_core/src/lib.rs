@@ -4,6 +4,7 @@
 //! feature adds the PyO3 bindings that maturin builds into the extension module.
 
 pub mod format;
+pub mod mcts;
 pub mod pack;
 pub mod pgn;
 

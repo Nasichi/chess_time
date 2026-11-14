@@ -6,7 +6,8 @@ Used by chess GUIs (via scripts/uci.sh), fastchess and lichess-bot. Options:
     UCI_Opponent                sent by GUIs / lichess-bot as "<title> <elo> <computer|human> <name>";
                                 its rating becomes the opponent conditioning in TargetElo mode
     UCI_ShowWDL                 add "wdl W D L" to info lines
-    Nodes                       fixed search nodes per move (0 = policy only)
+    Nodes                       fixed search nodes per move (0 = by time in Strength mode, policy
+                                only in TargetElo mode; 1 = always policy only)
     Temperature                 sampling temperature in percent (-1 = mode default)
     MoveOverhead                milliseconds kept in reserve for network lag
     StrengthElo                 rating conditioning in Strength mode
@@ -178,6 +179,8 @@ class UciEngine:
         elif cmd == "ucinewgame":
             self.wait(stop=True)
             self.board = chess.Board()
+            if self.player is not None:
+                self.player.searcher.reset()
         elif cmd == "position":
             self.wait(stop=True)
             try:
@@ -225,21 +228,30 @@ class UciEngine:
         self._thread.join()
         self._thread = None
 
+    def send_info(self, choice) -> None:
+        depth = max(1, len(choice.pv))
+        info = f"info depth {depth} nodes {choice.nodes}"
+        if choice.seconds > 0:
+            info += f" time {round(choice.seconds * 1000)} nps {round(choice.nodes / choice.seconds)}"
+        info += f" score cp {value_to_cp(choice.value)}"
+        if self.values["UCI_ShowWDL"]:
+            info += " wdl " + " ".join(str(round(1000 * x)) for x in choice.wdl)
+        self.send(info + " pv " + " ".join(m.uci() for m in choice.pv))
+
     def _search(self, board: chess.Board, limits: Limits) -> None:
         try:
             if not any(board.legal_moves):
                 self.send("info string no legal moves")
                 self.send("bestmove 0000")
                 return
-            choice = self.ensure_player().choose(board, limits, self._stop)
-            info = f"info depth 1 nodes {choice.nodes} score cp {value_to_cp(choice.value)}"
-            if self.values["UCI_ShowWDL"]:
-                info += " wdl " + " ".join(str(round(1000 * x)) for x in choice.wdl)
-            self.send(info + " pv " + " ".join(m.uci() for m in choice.pv))
+            choice = self.ensure_player().choose(board, limits, self._stop, self.send_info)
+            self.send_info(choice)
             if limits.infinite:
                 self._stop.wait()  # UCI: no bestmove before `stop` in infinite mode
             self.send(f"bestmove {choice.move.uci()}")
-        except Exception as e:  # keep the protocol alive; report on stderr and to the GUI
+        except BaseException as e:  # incl. Rust panics: keep the protocol alive, report the error
+            if isinstance(e, KeyboardInterrupt | SystemExit):
+                raise
             print(f"{NAME}: search failed: {e!r}", file=sys.stderr)
             self.send(f"info string error: {e}")
             move = next(iter(board.legal_moves), None)
