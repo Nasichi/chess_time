@@ -1,0 +1,23 @@
+[package]
+name = "chess_time_core"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+name = "chess_time_core"
+crate-type = ["cdylib", "rlib"]
+
+[features]
+# The Python bindings are optional so that `cargo test` runs without libpython.
+python = ["dep:pyo3", "dep:numpy"]
+
+[dependencies]
+shakmaty = "0.30"
+rayon = "1.12"
+pyo3 = { version = "0.30", features = ["abi3-py312"], optional = true }
+numpy = { version = "0.30", optional = true }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

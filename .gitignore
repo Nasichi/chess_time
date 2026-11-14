@@ -1,0 +1,15 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.ruff_cache/
+
+# Rust
+target/
+*.so
+
+# Data, runs, external tools (large, local only)
+data/
+runs/
+tools/

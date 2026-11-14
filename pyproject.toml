@@ -1,0 +1,67 @@
+[project]
+name = "chess-time"
+version = "0.1.0"
+description = "Chess model training (imitation, Stockfish ablations, evolution, self-play) and a Lichess bot"
+readme = "README.md"
+requires-python = ">=3.12,<3.14"
+dependencies = [
+    "chess-time-core",
+    "chess>=1.11",
+    "huggingface-hub>=0.30",
+    "numpy>=2.0",
+    "polars>=1.20",
+    "pyyaml>=6.0",
+    "tensorboard>=2.18",
+    "tqdm>=4.66",
+    # GPU stack (ROCm). The rocm-sdk packages are listed explicitly so that they
+    # resolve from the PyTorch ROCm index rather than PyPI.
+    "torch==2.15.0",
+    "rocm[libraries,device-gfx1030]==10.0.*",
+    "rocm-sdk-core==10.0.*",
+    "rocm-sdk-libraries==10.0.*",
+    "rocm-sdk-device-gfx1030==10.0.*",
+    "triton-rocm~=3.9.0",
+]
+
+[project.scripts]
+chess-time = "chess_time.ops.cli:main"
+
+[dependency-groups]
+dev = ["pytest>=8.0", "ruff>=0.8"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.uv]
+environments = ["sys_platform == 'linux' and platform_machine == 'x86_64'"]
+# torch pins rocm[device-all]; only ship the gfx1030 (RX 6800/6900) device libraries.
+override-dependencies = ["rocm[libraries,device-gfx1030]==10.0.*"]
+
+[tool.uv.workspace]
+members = ["rust/chess_time_core"]
+
+[tool.uv.sources]
+chess-time-core = { workspace = true }
+torch = { index = "pytorch-rocm" }
+rocm = { index = "pytorch-rocm" }
+rocm-sdk-core = { index = "pytorch-rocm" }
+rocm-sdk-libraries = { index = "pytorch-rocm" }
+rocm-sdk-device-gfx1030 = { index = "pytorch-rocm" }
+triton-rocm = { index = "pytorch-rocm" }
+
+[[tool.uv.index]]
+# rocm10.1 has no torch wheels yet (2026-11-14); fall back to rocm7.2 if gfx1030 misbehaves.
+name = "pytorch-rocm"
+url = "https://download.pytorch.org/whl/rocm10.0"
+explicit = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 110
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]

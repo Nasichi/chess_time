@@ -1,0 +1,18 @@
+[project]
+name = "chess-time-core"
+version = "0.1.0"
+description = "Rust hot paths for chess_time (PGN packing; later movegen, MCTS, game farm)"
+requires-python = ">=3.12"
+dependencies = ["numpy>=2.0"]
+
+[build-system]
+requires = ["maturin>=1.9,<2.0"]
+build-backend = "maturin"
+
+[tool.maturin]
+features = ["python", "pyo3/extension-module"]
+module-name = "chess_time_core"
+
+[tool.uv]
+# Rebuild the extension whenever Rust sources change.
+cache-keys = [{ file = "pyproject.toml" }, { file = "Cargo.toml" }, { file = "src/**/*.rs" }]
