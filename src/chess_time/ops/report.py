@@ -4,7 +4,7 @@ import json
 import time
 from pathlib import Path
 
-BIN_LABELS = ["<600"] + [f"{600 + 100 * i}" for i in range(20)] + ["2600+"]
+from chess_time.data.lichess import BIN_LABELS
 
 
 def _metrics(run_dir: Path) -> list[dict]:

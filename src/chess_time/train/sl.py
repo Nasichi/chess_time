@@ -23,7 +23,7 @@ import yaml
 
 from chess_time.data import dataset, features
 from chess_time.data import format as fmt
-from chess_time.data.lichess import N_BINS
+from chess_time.data.lichess import BIN_LABELS, N_BINS
 from chess_time.data.sf_label import budget_labels
 from chess_time.model.chessformer import ENGINE, ENGINE_ELO, Chessformer, config_from, hl_gauss_targets
 from chess_time.train import checkpoint
@@ -281,10 +281,18 @@ class Trainer:
         if self._tb is None:
             from torch.utils.tensorboard import SummaryWriter
 
-            self._tb = SummaryWriter(self.run_dir / "tb")
+            self._tb = SummaryWriter(self.run_dir / "tb", flush_secs=30)
+            config = yaml.safe_dump(self.cfg.to_dict(), sort_keys=False)
+            self._tb.add_text("config", f"```\n{config}\n```", self.step)
         for key, value in values.items():
             if isinstance(value, int | float):
                 self._tb.add_scalar(f"{kind}/{key}", value, self.step)
+            elif key.endswith("_per_bin"):  # one curve per rating bin, e.g. val_move_matching_by_rating/1500
+                for label, x in zip(BIN_LABELS, value, strict=True):
+                    if x is not None:
+                        self._tb.add_scalar(
+                            f"{kind}_{key.removesuffix('_per_bin')}_by_rating/{label}", x, self.step
+                        )
 
     def validate(self) -> dict | None:
         if self.val is None:

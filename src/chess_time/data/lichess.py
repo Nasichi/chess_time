@@ -24,6 +24,7 @@ from chess_time.data.format import GAME_DTYPE, PLY_BYTES
 
 DB_URL = "https://database.lichess.org/standard/lichess_db_standard_rated_{month}.pgn.zst"
 N_BINS = 22
+BIN_LABELS = ["<600"] + [f"{600 + 100 * i}" for i in range(20)] + ["2600+"]
 SCHEMA_VERSION = 1
 
 
