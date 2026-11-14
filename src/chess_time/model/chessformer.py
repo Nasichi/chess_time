@@ -21,6 +21,8 @@ from torch import nn
 from chess_time.data.features import N_FEATURES
 
 MAX_ELO = 5000.0
+HUMAN, ENGINE = 0, 1  # label source embedding
+ENGINE_ELO = 3000  # rating conditioning (both sides) for the engine source, in training and play
 
 
 @dataclass(frozen=True)

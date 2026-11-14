@@ -14,10 +14,17 @@ import torch
 from chess_time.data import features as feat
 from chess_time.data.features import HISTORY
 from chess_time.data.format import PLY_BYTES
-from chess_time.model.chessformer import Chessformer, ChessformerConfig
+from chess_time.model.chessformer import (
+    ENGINE,
+    ENGINE_ELO,
+    HUMAN,
+    Chessformer,
+    ChessformerConfig,
+    hl_gauss_mean,
+)
 from chess_time.train import checkpoint
 
-HUMAN, ENGINE = 0, 1  # source embedding
+__all__ = ["ENGINE", "ENGINE_ELO", "HUMAN", "Net", "history_plies", "legal_actions", "resolve_checkpoint"]
 
 
 def resolve_checkpoint(path: Path | str) -> Path:
@@ -61,6 +68,10 @@ class Net:
         self.model.load_state_dict(state["model"])
         self.model.to(self.device).eval()
         self.half = self.device.type == "cuda"
+        labels = (state.get("config") or {}).get("labels") or {}
+        trained = bool(labels.get("dir"))
+        self.engine_policy = trained and labels.get("engine_policy", "none") != "none"
+        self.engine_value = trained and bool(labels.get("engine_value", True))
 
     @torch.inference_mode()
     def evaluate(
@@ -70,10 +81,13 @@ class Net:
         self_elo: np.ndarray,
         opp_elo: np.ndarray,
         source: np.ndarray | None = None,
+        value: str = "human",
     ) -> tuple[np.ndarray, np.ndarray]:
         """plies uint8 [B, H, 40] → (policy logits float32 [B, N_ACTIONS], WDL probabilities [B, 3]).
 
         WDL is from the side to move's view; ratings are the side to move's own and its opponent's.
+        value="engine" takes the expected score from the engine value head (Stockfish-trained) and
+        keeps the draw share of the WDL head where it fits.
         """
         dev = self.device
 
@@ -84,11 +98,16 @@ class Net:
         src = None if source is None else t(source)
         with torch.autocast(dev.type, dtype=torch.float16, enabled=self.half):
             out = self.model(x, t(self_elo), t(opp_elo), src)
-        return out["policy"].float().cpu().numpy(), out["wdl"].float().softmax(-1).cpu().numpy()
+        wdl = out["wdl"].float().softmax(-1)
+        if value == "engine":
+            score = hl_gauss_mean(out["engine_value"].float())
+            draw = torch.minimum(wdl[:, 1], 2 * torch.minimum(score, 1 - score))
+            wdl = torch.stack([score - draw / 2, draw, 1 - score - draw / 2], dim=-1)
+        return out["policy"].float().cpu().numpy(), wdl.cpu().numpy()
 
     def evaluate_board(
-        self, board: chess.Board, self_elo: int, opp_elo: int, source: int = HUMAN
+        self, board: chess.Board, self_elo: int, opp_elo: int, source: int = HUMAN, value: str = "human"
     ) -> tuple[np.ndarray, np.ndarray]:
         plies, n = history_plies(board)
-        logits, wdl = self.evaluate(plies[None], [n], [self_elo], [opp_elo], [source])
+        logits, wdl = self.evaluate(plies[None], [n], [self_elo], [opp_elo], [source], value)
         return logits[0], wdl[0]

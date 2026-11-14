@@ -36,6 +36,14 @@ def cmd_data_index(args: argparse.Namespace) -> None:
     print("per bin:", info["bin_counts"])
 
 
+def cmd_data_subset(args: argparse.Namespace) -> None:
+    from chess_time.data.index import subset_index
+    from chess_time.data.sf_label import budget_labels
+
+    info = subset_index(args.index, budget_labels(args.labels, args.positions), args.out, args.seed)
+    print(f"{args.out}: {info['n_samples']:,} labelled positions")
+
+
 def cmd_data_stats(args: argparse.Namespace) -> None:
     from chess_time.data.lichess import stats
 
@@ -244,6 +252,14 @@ def build_parser() -> argparse.ArgumentParser:
     idx.add_argument("--max-samples", type=int)
     idx.add_argument("--seed", type=int, default=0)
     idx.set_defaults(func=cmd_data_index)
+
+    sub_ = data.add_parser("subset", help="index of only the Stockfish-labelled positions (arm A3)")
+    sub_.add_argument("--index", type=Path, required=True, help="the index the labels were made from")
+    sub_.add_argument("--labels", type=Path, required=True, help="label directory")
+    sub_.add_argument("--positions", type=int, help="label budget (first N labels; default all)")
+    sub_.add_argument("--out", type=Path, required=True)
+    sub_.add_argument("--seed", type=int, default=0)
+    sub_.set_defaults(func=cmd_data_subset)
 
     st = data.add_parser("stats", help="totals over packed shards")
     st.add_argument("--root", type=Path, default=DATA_ROOT)

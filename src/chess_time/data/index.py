@@ -92,3 +92,27 @@ def build_index(roots: list[Path], months: list[str], out_dir: Path, cfg: IndexC
     }
     (out_dir / "index.json").write_text(json.dumps(info, indent=1))
     return info
+
+
+def subset_index(src_dir: Path, labels_path: Path, out_dir: Path, seed: int = 0) -> dict:
+    """An index of only the labelled positions of `src_dir` (engine-only arm A3), one sample each.
+
+    Keeps the source's shard list, so global ply numbers and labels stay valid."""
+    info = json.loads((Path(src_dir) / "index.json").read_text())
+    samples = np.load(Path(src_dir) / "samples.npy")
+    labelled = np.load(labels_path, mmap_mode="r")["ply"]
+    _, first = np.unique(samples["ply"], return_index=True)
+    unique = samples[first]
+    keep = unique[np.isin(unique["ply"], labelled)]
+    np.random.default_rng(seed).shuffle(keep)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    np.save(out_dir / "samples.npy", keep)
+    out = {
+        "shards": info["shards"],
+        "months": info["months"],
+        "config": {"subset_of": str(src_dir), "labels": str(labels_path), "seed": seed},
+        "n_samples": len(keep),
+        "bin_counts": np.bincount(keep["bin"], minlength=N_BINS).tolist(),
+    }
+    (out_dir / "index.json").write_text(json.dumps(out, indent=1))
+    return out

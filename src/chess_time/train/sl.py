@@ -3,6 +3,11 @@
 A run lives in runs/<name>/: config.yaml, checkpoints/, metrics.jsonl, tb/ (TensorBoard), state.json.
 Training stops when total_steps is reached, at a deadline, after max_steps, or when `should_stop()`
 returns True; in every case a checkpoint is written first.
+
+With Stockfish labels (config `labels`, arms A1-A3) the labelled positions of each batch get a
+second forward pass with the `engine` source embedding at ENGINE_ELO, trained on Stockfish's
+expected score (engine value head) and/or move (policy head). Engine terms are summed over the
+labelled rows and divided by the batch size, so they count per position like the human terms.
 """
 
 import json
@@ -19,9 +24,10 @@ import yaml
 from chess_time.data import dataset, features
 from chess_time.data import format as fmt
 from chess_time.data.lichess import N_BINS
-from chess_time.model.chessformer import Chessformer, config_from
+from chess_time.data.sf_label import budget_labels
+from chess_time.model.chessformer import ENGINE, ENGINE_ELO, Chessformer, config_from, hl_gauss_targets
 from chess_time.train import checkpoint
-from chess_time.train.config import TrainConfig, config_from_dict
+from chess_time.train.config import LabelConfig, LossConfig, TrainConfig, config_from_dict
 
 
 def lr_lambda(cfg) -> Callable[[int], float]:
@@ -43,21 +49,71 @@ def param_groups(model: torch.nn.Module, weight_decay: float) -> list[dict]:
 
 
 def losses(out: dict, batch: features.Batch, cfg) -> dict[str, torch.Tensor]:
+    """Human targets: the move played (policy head) and the game result (WDL head)."""
     policy = F.cross_entropy(out["policy"].float(), batch.policy, reduction="none")
     value = F.cross_entropy(out["wdl"].float(), batch.wdl, reduction="none")
     w = torch.ones_like(policy)
     if cfg.rating_weight:
         w = batch.self_elo.float().clamp(400, 3000)
         w = w / w.mean()
-    total = (w * (policy + cfg.value_weight * value)).mean()
+    total = (w * (cfg.policy_weight * policy + cfg.value_weight * value)).mean()
     return {"loss": total, "policy_loss": policy.mean(), "value_loss": value.mean()}
+
+
+def engine_policy_targets(batch: features.Batch, rows: torch.Tensor, temperature_cp: float):
+    """(actions [R, K], weights [R, K]): softmax over the top-k scores; best move alone without MultiPV."""
+    valid = batch.sf_topk_valid[rows]
+    cp = batch.sf_topk_cp[rows].masked_fill(~valid, -torch.inf)
+    weights = torch.softmax(cp / temperature_cp, dim=-1).nan_to_num(0.0)
+    actions = batch.sf_topk_action[rows]
+    no_topk = ~valid.any(-1)
+    actions = torch.where(no_topk[:, None], batch.sf_action[rows, None].expand_as(actions), actions)
+    one_hot = torch.zeros_like(weights)
+    one_hot[:, 0] = 1.0
+    return actions, torch.where(no_topk[:, None], one_hot, weights)
+
+
+def engine_losses(
+    out: dict, batch: features.Batch, rows: torch.Tensor, loss: LossConfig, labels: LabelConfig
+) -> dict[str, torch.Tensor]:
+    """Stockfish targets on the labelled `rows` (engine-source outputs); totals are sums over rows."""
+    parts, total = {}, out["policy"].new_zeros((), dtype=torch.float32)
+    if labels.engine_value:
+        logits = out["engine_value"].float()
+        target = hl_gauss_targets(batch.sf_score[rows], logits.shape[-1])
+        value = -(target * F.log_softmax(logits, -1)).sum(-1)
+        total = total + loss.engine_value_weight * value.sum()
+        parts["engine_value_loss"] = value.mean()
+    if labels.engine_policy != "none":
+        logits = out["policy"].float()
+        if labels.engine_policy == "best":
+            policy = F.cross_entropy(logits, batch.sf_action[rows], reduction="none")
+        else:
+            actions, weights = engine_policy_targets(batch, rows, loss.topk_temperature_cp)
+            policy = -(weights * F.log_softmax(logits, -1).gather(1, actions)).sum(-1)
+        total = total + loss.engine_policy_weight * policy.sum()
+        parts["engine_policy_loss"] = policy.mean()
+        parts["engine_accuracy"] = (logits.argmax(-1) == batch.sf_action[rows]).float().mean()
+    parts["engine_total"] = total
+    return parts
+
+
+def uses_engine(labels: LabelConfig) -> bool:
+    return labels.dir is not None and (labels.engine_value or labels.engine_policy != "none")
+
+
+def engine_forward(model, batch: features.Batch, rows: torch.Tensor) -> dict:
+    n = len(rows)
+    elo = torch.full((n,), ENGINE_ELO, dtype=torch.long, device=rows.device)
+    source = torch.full((n,), ENGINE, dtype=torch.long, device=rows.device)
+    return model(batch.features[rows], elo, elo, source)
 
 
 class ValidationSet:
     """A fixed set of validation batches with precomputed legal-move masks (sparse)."""
 
-    def __init__(self, index_dir: Path, batch_size: int, n_batches: int):
-        stream = dataset.BatchStream(index_dir, batch_size, seed=0)
+    def __init__(self, index_dir: Path, batch_size: int, n_batches: int, labels: Path | None = None):
+        stream = dataset.BatchStream(index_dir, batch_size, seed=0, labels=labels)
         per_epoch = len(dataset.SampleIndex(index_dir)) // batch_size
         self.batches = [stream.batch(b) for b in range(min(n_batches, per_epoch))]
         self.legal = []
@@ -72,37 +128,66 @@ class ValidationSet:
             )
 
     @torch.no_grad()
-    def evaluate(self, model: torch.nn.Module, device, amp: bool) -> dict:
+    def evaluate(self, model: torch.nn.Module, device, amp: bool, engine: bool = False) -> dict:
+        """Human move-matching per rating bin and value metrics; with Stockfish labels on the
+        validation positions also agreement with Stockfish's move; with `engine` also the
+        engine-source outputs (move-matching with humans and with Stockfish, engine value loss)."""
         model.eval()
         correct = np.zeros(N_BINS)
         total = np.zeros(N_BINS)
-        policy_loss = value_loss = value_correct = n = 0.0
+        sums = {k: 0.0 for k in ("policy_loss", "value_loss", "value_correct", "n")}
+        sums |= {k: 0.0 for k in ("sf_n", "sf_agree", "engine_match", "engine_sf_agree", "engine_value_loss")}
         for raw, (rows, cols) in zip(self.batches, self.legal, strict=True):
             batch = features.make_batch(raw, device)
+            mask = torch.zeros(len(batch.policy), features.N_ACTIONS, dtype=torch.bool, device=device)
+            mask[rows.to(device), cols.to(device)] = True
+            labelled = batch.sf_mask if batch.sf_mask is not None else torch.zeros_like(mask[:, 0])
             with torch.autocast(device.type, dtype=torch.float16, enabled=amp):
                 out = model(batch.features, batch.self_elo, batch.opp_elo)
             logits = out["policy"].float()
-            mask = torch.zeros_like(logits, dtype=torch.bool)
-            mask[rows.to(device), cols.to(device)] = True
             pred = logits.masked_fill(~mask, -torch.inf).argmax(-1)
             hit = (pred == batch.policy).cpu().numpy()
             bins = batch.bin.cpu().numpy()
             np.add.at(correct, bins, hit)
             np.add.at(total, bins, 1)
-            policy_loss += F.cross_entropy(logits, batch.policy, reduction="sum").item()
-            value_loss += F.cross_entropy(out["wdl"].float(), batch.wdl, reduction="sum").item()
-            value_correct += (out["wdl"].argmax(-1) == batch.wdl).sum().item()
-            n += len(batch.policy)
+            sums["policy_loss"] += F.cross_entropy(logits, batch.policy, reduction="sum").item()
+            sums["value_loss"] += F.cross_entropy(out["wdl"].float(), batch.wdl, reduction="sum").item()
+            sums["value_correct"] += (out["wdl"].argmax(-1) == batch.wdl).sum().item()
+            sums["n"] += len(batch.policy)
+            if labelled.any():
+                sums["sf_n"] += labelled.sum().item()
+                sums["sf_agree"] += ((pred == batch.sf_action) & labelled).sum().item()
+            if engine:
+                every = torch.arange(len(batch.policy), device=device)
+                with torch.autocast(device.type, dtype=torch.float16, enabled=amp):
+                    eout = engine_forward(model, batch, every)
+                epred = eout["policy"].float().masked_fill(~mask, -torch.inf).argmax(-1)
+                sums["engine_match"] += (epred == batch.policy).sum().item()
+                if labelled.any():
+                    sums["engine_sf_agree"] += ((epred == batch.sf_action) & labelled).sum().item()
+                    logits_v = eout["engine_value"].float()[labelled]
+                    target = hl_gauss_targets(batch.sf_score[labelled], logits_v.shape[-1])
+                    sums["engine_value_loss"] += -(target * F.log_softmax(logits_v, -1)).sum().item()
         model.train()
+        n = sums["n"]
         per_bin = np.where(total > 0, correct / np.maximum(total, 1), np.nan)
-        return {
+        result = {
             "move_matching": float(correct.sum() / max(total.sum(), 1)),
             "move_matching_per_bin": [None if np.isnan(x) else round(float(x), 4) for x in per_bin],
-            "policy_loss": policy_loss / n,
-            "value_loss": value_loss / n,
-            "value_accuracy": value_correct / n,
+            "policy_loss": sums["policy_loss"] / n,
+            "value_loss": sums["value_loss"] / n,
+            "value_accuracy": sums["value_correct"] / n,
             "positions": int(n),
         }
+        sf_n = sums["sf_n"]
+        if sf_n:
+            result["sf_agreement"] = sums["sf_agree"] / sf_n
+        if engine:
+            result["engine_move_matching"] = sums["engine_match"] / n
+            if sf_n:
+                result["engine_sf_agreement"] = sums["engine_sf_agree"] / sf_n
+                result["engine_value_loss"] = sums["engine_value_loss"] / sf_n
+        return result
 
 
 class Trainer:
@@ -128,9 +213,16 @@ class Trainer:
             log(f"{cfg.name}: resumed from {path.name} (step {self.step:,})")
         else:
             (self.run_dir / "config.yaml").write_text(yaml.safe_dump(cfg.to_dict(), sort_keys=False))
+        self.engine = uses_engine(cfg.labels)
+        self.labels = None
+        if cfg.labels.dir is not None:
+            self.labels = budget_labels(Path(cfg.labels.dir), cfg.labels.max_positions)
         self.val = None
         if cfg.data.val_index:
-            self.val = ValidationSet(Path(cfg.data.val_index), cfg.data.batch_size, cfg.train.val_batches)
+            val_labels = budget_labels(Path(cfg.labels.val_dir)) if cfg.labels.val_dir else None
+            self.val = ValidationSet(
+                Path(cfg.data.val_index), cfg.data.batch_size, cfg.train.val_batches, val_labels
+            )
         self._tb = None
 
     # ---- state ----
@@ -197,7 +289,7 @@ class Trainer:
     def validate(self) -> dict | None:
         if self.val is None:
             return None
-        result = self.val.evaluate(self.model, self.device, self.amp)
+        result = self.val.evaluate(self.model, self.device, self.amp, engine=self.engine)
         self._record("val", result)
         self.log(
             f"{self.cfg.name} step {self.step:,}: val move-matching {result['move_matching']:.4f}, "
@@ -218,45 +310,45 @@ class Trainer:
             self._write_state("done")
             return "done"
         self.sessions += 1
-        stream = dataset.BatchStream(Path(cfg.data.train_index), cfg.data.batch_size, cfg.seed, self.step)
+        stream = dataset.BatchStream(
+            Path(cfg.data.train_index), cfg.data.batch_size, cfg.seed, self.step, labels=self.labels
+        )
         loader = dataset.make_loader(stream, cfg.data.workers, pin_memory=self.device.type == "cuda")
         start_step, session_start = self.step, time.time()
-        window = {"loss": 0.0, "policy_loss": 0.0, "value_loss": 0.0, "accuracy": 0.0, "n": 0}
-        window_start = time.time()
+        window: dict[str, list[float]] = {}
+        window_start, window_steps = time.time(), 0
         reason = "done"
         self.model.train()
         for raw in loader:
             batch = features.make_batch(raw, self.device)
-            with torch.autocast(self.device.type, dtype=torch.float16, enabled=self.amp):
-                out = self.forward(batch.features, batch.self_elo, batch.opp_elo)
-            parts = losses(out, batch, cfg.loss)
-            self.opt.zero_grad(set_to_none=True)
-            self.scaler.scale(parts["loss"]).backward()
-            self.scaler.unscale_(self.opt)
-            torch.nn.utils.clip_grad_norm_(self.model.parameters(), cfg.optim.grad_clip)
-            self.scaler.step(self.opt)
-            self.scaler.update()
+            parts = self.step_losses(batch)
+            # A batch without anything to learn from (engine-only arm, no labelled rows) still counts
+            # as a step, so the step number keeps addressing the batch stream for exact resume.
+            if parts is not None:
+                self.opt.zero_grad(set_to_none=True)
+                self.scaler.scale(parts["loss"]).backward()
+                self.scaler.unscale_(self.opt)
+                torch.nn.utils.clip_grad_norm_(self.model.parameters(), cfg.optim.grad_clip)
+                self.scaler.step(self.opt)
+                self.scaler.update()
             self.sched.step()
             self.step += 1
             self.positions += len(batch.policy)
 
-            for key in ("loss", "policy_loss", "value_loss"):
-                window[key] += parts[key].item()
-            window["accuracy"] += (out["policy"].argmax(-1) == batch.policy).float().mean().item()
-            window["n"] += 1
+            for key, value in (parts or {}).items():
+                window.setdefault(key, []).append(value.item())
+            window_steps += 1
             if self.step % cfg.train.log_every == 0:
                 elapsed = time.time() - window_start
-                n = window.pop("n")
-                values = {k: v / n for k, v in window.items()}
+                values = {k: sum(v) / len(v) for k, v in window.items()}
                 values["lr"] = self.sched.get_last_lr()[0]
-                values["positions_per_s"] = n * cfg.data.batch_size / max(elapsed, 1e-9)
+                values["positions_per_s"] = window_steps * cfg.data.batch_size / max(elapsed, 1e-9)
                 if self.amp:
                     values["grad_scale"] = self.scaler.get_scale()
                 if self.device.type == "cuda":
                     values["max_mem_gb"] = torch.cuda.max_memory_allocated() / 1e9
                 self._record("train", values)
-                window = {"loss": 0.0, "policy_loss": 0.0, "value_loss": 0.0, "accuracy": 0.0, "n": 0}
-                window_start = time.time()
+                window, window_start, window_steps = {}, time.time(), 0
             if self.step % cfg.train.val_every == 0:
                 self.validate()
             if self.step % cfg.train.ckpt_every == 0:
@@ -285,6 +377,32 @@ class Trainer:
             self._tb.flush()
         self.log(f"{cfg.name}: stopped at step {self.step:,} ({reason}), {self.gpu_seconds / 3600:.2f} GPU-h")
         return reason
+
+    def step_losses(self, batch: features.Batch) -> dict | None:
+        """Losses for one batch: human targets on all rows, Stockfish targets on labelled rows."""
+        cfg = self.cfg
+        parts, total = {}, None
+        if cfg.loss.policy_weight > 0 or cfg.loss.value_weight > 0:
+            with torch.autocast(self.device.type, dtype=torch.float16, enabled=self.amp):
+                out = self.forward(batch.features, batch.self_elo, batch.opp_elo)
+            human = losses(out, batch, cfg.loss)
+            total = human.pop("loss")
+            parts.update(human)
+            parts["accuracy"] = (out["policy"].argmax(-1) == batch.policy).float().mean()
+        if self.engine and batch.sf_mask is not None:
+            rows = torch.nonzero(batch.sf_mask).squeeze(1)
+            parts["labelled"] = torch.tensor(len(rows) / len(batch.policy))
+            if len(rows):
+                with torch.autocast(self.device.type, dtype=torch.float16, enabled=self.amp):
+                    eout = engine_forward(self.forward, batch, rows)
+                engine = engine_losses(eout, batch, rows, cfg.loss, cfg.labels)
+                term = engine.pop("engine_total") / len(batch.policy)
+                total = term if total is None else total + term
+                parts.update(engine)
+        if total is None:
+            return None
+        parts["loss"] = total
+        return {k: v if k == "loss" else v.detach() for k, v in parts.items()}
 
     def _account(self, since: float) -> None:
         if self.device.type == "cuda":

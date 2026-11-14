@@ -1,7 +1,9 @@
 """Stockfish labels for a subset of training positions (the "+SF" arms of the RQ1 ablation).
 
-Positions are taken in the (pre-shuffled) order of a sample index, so the first N form a random
-subset. Labels are keyed by the index's global ply numbers and written in resumable chunks:
+Positions are the index's distinct positions in a seeded random order (`label_order`), so the
+first N form a random subset spread evenly over the training stream, and smaller label budgets are
+nested in larger ones. Labels are keyed by the index's global ply numbers and written in resumable
+chunks:
 
     data/labels/<name>/chunk-00000.npy   LABEL_DTYPE
     data/labels/<name>/meta.json         engine, nodes, multipv, index
@@ -44,6 +46,7 @@ class LabelConfig:
     workers: int = 6
     chunk: int = 100_000
     nice: int = 10
+    seed: int = 0  # order in which positions get labelled (fixed, so labelling can resume)
 
 
 _engine: chess.engine.SimpleEngine | None = None
@@ -84,15 +87,21 @@ def _label(task: tuple[np.ndarray, list[str]]) -> np.ndarray:
     return out
 
 
+def label_order(index, seed: int = 0) -> np.ndarray:
+    """The index's distinct positions (global plies) in a seeded random order.
+
+    Not the index's own order: batches are contiguous slices of the pre-shuffled index, so its first
+    N positions would all land in the same batches instead of spreading over every batch."""
+    plies = np.unique(np.asarray(index.samples["ply"]))
+    return plies[np.random.default_rng(seed).permutation(len(plies))]
+
+
 def label_index(index_dir: Path, out_dir: Path, max_positions: int, cfg: LabelConfig, log=print) -> int:
     # Imported here so that worker processes (which import this module) do not load torch.
     from chess_time.data.dataset import PackedData, SampleIndex
 
     index = SampleIndex(index_dir)
-    # Balancing repeats positions (up to max_upsample times): dedupe, keeping index order.
-    order = np.asarray(index.samples["ply"][: max_positions * 5])
-    _, first = np.unique(order, return_index=True)
-    plies = order[np.sort(first)][:max_positions]
+    plies = label_order(index, cfg.seed)[:max_positions]
     data = PackedData(index.info["shards"])
     out_dir.mkdir(parents=True, exist_ok=True)
     meta = {"index": str(index_dir), "positions": len(plies), "config": asdict(cfg)}
@@ -125,3 +134,27 @@ def label_index(index_dir: Path, out_dir: Path, max_positions: int, cfg: LabelCo
 def load_labels(out_dir: Path) -> np.ndarray:
     chunks = sorted(Path(out_dir).glob("chunk-*.npy"))
     return np.concatenate([np.load(c) for c in chunks]) if chunks else np.zeros(0, LABEL_DTYPE)
+
+
+def budget_labels(label_dir: Path, n: int | None = None) -> Path:
+    """The first `n` labels (all if None), sorted by ply for lookups, cached as sorted-<n>.npy.
+
+    Labels are written in the index's pre-shuffled order, so the first n are a random subset and
+    smaller budgets are nested in larger ones. The file is memory-mapped by the data workers.
+    """
+    label_dir = Path(label_dir)
+    labels = None
+    if n is None:
+        labels = load_labels(label_dir)
+        n = len(labels)
+    path = label_dir / f"sorted-{n}.npy"
+    if path.exists():
+        return path
+    labels = load_labels(label_dir) if labels is None else labels
+    if len(labels) < n:
+        raise ValueError(f"{label_dir} has {len(labels):,} labels, fewer than the budget of {n:,}")
+    chosen = np.sort(labels[:n], order="ply")
+    tmp = path.with_suffix(".tmp.npy")
+    np.save(tmp, chosen)
+    os.replace(tmp, path)
+    return path

@@ -81,10 +81,12 @@ class Searcher:
         max_nodes: int | None = None,
         stop: threading.Event | None = None,
         on_info: Callable[[SearchResult], None] | None = None,
+        source: int = HUMAN,
+        value: str = "human",
     ) -> SearchResult:
         if time_ms is None and max_nodes is None and stop is None:
             raise ValueError("search needs a time, node or stop limit")
-        tree = self._tree_for(board, (own_elo, opp_elo))
+        tree = self._tree_for(board, (own_elo, opp_elo, source, value))
         start, start_visits = time.monotonic(), tree.visits
         deadline = None if time_ms is None else start + time_ms / 1000
         next_info = start + self.cfg.info_every_s
@@ -101,7 +103,8 @@ class Searcher:
                 ours = ((plies[:, 0, 38] & 1) == 1) == black_root
                 own = np.where(ours, own_elo, opp_elo)
                 opp = np.where(ours, opp_elo, own_elo)
-                logits, wdl = self.net.evaluate(plies, hist_len, own, opp, np.full(len(hist_len), HUMAN))
+                sources = np.full(len(hist_len), source)
+                logits, wdl = self.net.evaluate(plies, hist_len, own, opp, sources, value)
                 rows = np.repeat(np.arange(len(hist_len)), np.diff(offsets))
                 tree.expand(
                     logits[rows, actions].astype(np.float32),

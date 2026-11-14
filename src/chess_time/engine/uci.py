@@ -12,6 +12,8 @@ Used by chess GUIs (via scripts/uci.sh), fastchess and lichess-bot. Options:
     MoveOverhead                milliseconds kept in reserve for network lag
     StrengthElo                 rating conditioning in Strength mode
     Threads                     CPU threads for the network (0 = torch default)
+    Source, ValueSource         auto | human | engine: policy source and value head in Strength mode
+                                (auto: engine when the checkpoint was trained on Stockfish targets)
     Checkpoint                  run directory or checkpoint file
 
 The network loads on the first `isready` or `go`. With `--device cpu` (the default) the GPU is hidden
@@ -37,16 +39,19 @@ DEFAULT_CHECKPOINT = "runs/a0_s5m"
 @dataclass
 class Option:
     name: str
-    kind: str  # check | spin | string
+    kind: str  # check | spin | string | combo
     default: object
     lo: int | None = None
     hi: int | None = None
+    choices: tuple[str, ...] = ()
 
     def declaration(self, current: object) -> str:
         default = str(current).lower() if self.kind == "check" else current
         text = f"option name {self.name} type {self.kind} default {default if default != '' else '<empty>'}"
         if self.kind == "spin":
             text += f" min {self.lo} max {self.hi}"
+        if self.kind == "combo":
+            text += "".join(f" var {c}" for c in self.choices)
         return text
 
     def parse(self, value: str) -> object:
@@ -54,6 +59,10 @@ class Option:
             return value.strip().lower() == "true"
         if self.kind == "spin":
             return max(self.lo, min(self.hi, int(value)))
+        if self.kind == "combo":
+            if value.strip().lower() not in self.choices:
+                raise ValueError(value)
+            return value.strip().lower()
         return "" if value.strip() == "<empty>" else value.strip()
 
 
@@ -67,6 +76,8 @@ OPTIONS = [
     Option("MoveOverhead", "spin", 300, 0, 5000),
     Option("StrengthElo", "spin", 2800, 400, 5000),
     Option("Threads", "spin", 0, 0, 64),
+    Option("Source", "combo", "auto", choices=("auto", "human", "engine")),
+    Option("ValueSource", "combo", "auto", choices=("auto", "human", "engine")),
     Option("Checkpoint", "string", DEFAULT_CHECKPOINT),
 ]
 
@@ -162,6 +173,8 @@ class UciEngine:
             strength_elo=v["StrengthElo"],
             temperature=None if v["Temperature"] < 0 else v["Temperature"] / 100.0,
             nodes=v["Nodes"],
+            source=v["Source"],
+            value=v["ValueSource"],
         )
         self.player.time_cfg = TimeConfig(overhead_ms=v["MoveOverhead"])
         return self.player

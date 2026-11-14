@@ -12,6 +12,9 @@ Per square (token) features, N_FEATURES = 110:
 
 Actions (N_ACTIONS = 4288): from * 64 + to for normal moves and queen promotions, plus
 4096 + piece * 64 + from_file * 8 + to_file for under-promotions (piece 0 knight, 1 bishop, 2 rook).
+
+Stockfish labels (when the stream has them) become targets in the same side-to-move view: the best
+move and top-k moves as actions, and the expected score W + D/2 for the side to move.
 """
 
 from dataclasses import dataclass
@@ -35,9 +38,21 @@ class Batch:
     self_elo: torch.Tensor  # long [B]
     opp_elo: torch.Tensor  # long [B]
     bin: torch.Tensor  # long [B] rating bin of the game
+    # Stockfish targets (None without labels); rows without a label have sf_mask False.
+    sf_mask: torch.Tensor | None = None  # bool [B]
+    sf_action: torch.Tensor | None = None  # long [B] best move
+    sf_score: torch.Tensor | None = None  # float [B] expected score for the side to move, 0..1
+    sf_topk_action: torch.Tensor | None = None  # long [B, K] MultiPV moves
+    sf_topk_cp: torch.Tensor | None = None  # float [B, K] their scores, side-to-move view
+    sf_topk_valid: torch.Tensor | None = None  # bool [B, K]
 
     def to(self, device, non_blocking: bool = False) -> "Batch":
-        return Batch(*(t.to(device, non_blocking=non_blocking) for t in self.__dict__.values()))
+        return Batch(
+            **{
+                k: None if t is None else t.to(device, non_blocking=non_blocking)
+                for k, t in self.__dict__.items()
+            }
+        )
 
 
 def _u16(plies: torch.Tensor, at: int) -> torch.Tensor:
@@ -96,15 +111,35 @@ def features(plies: torch.Tensor, hist_len: torch.Tensor, dtype=torch.float32) -
     return out
 
 
-def actions(plies_now: torch.Tensor) -> torch.Tensor:
-    """Action index of the move played from each current position ([B, 40] → [B])."""
-    mv = _u16(plies_now, 32)
-    stm_black = (_u16(plies_now, 38) & 1).bool()
+def move_actions(mv: torch.Tensor, stm_black: torch.Tensor) -> torch.Tensor:
+    """Packed moves (format.encode_move, absolute squares) → action indices in the side-to-move view.
+
+    `stm_black` broadcasts against `mv` (e.g. [B, 1] for moves [B, K])."""
     frm, to, promo = mv & 63, (mv >> 6) & 63, mv >> 12
     frm = torch.where(stm_black, frm ^ 56, frm)
     to = torch.where(stm_black, to ^ 56, to)
     under = (promo >= 1) & (promo <= 3)
     return torch.where(under, 4096 + (promo - 1) * 64 + (frm % 8) * 8 + (to % 8), frm * 64 + to)
+
+
+def actions(plies_now: torch.Tensor) -> torch.Tensor:
+    """Action index of the move played from each current position ([B, 40] → [B])."""
+    return move_actions(_u16(plies_now, 32), (_u16(plies_now, 38) & 1).bool())
+
+
+def stockfish_targets(raw: dict[str, torch.Tensor], stm_black: torch.Tensor, device) -> dict:
+    best = raw["sf_best"].to(device)
+    wdl = raw["sf_wdl"].to(device).float() / 1000.0  # White's view
+    win = torch.where(stm_black, wdl[:, 2], wdl[:, 0])
+    topk = raw["sf_topk_move"].to(device)
+    return {
+        "sf_mask": raw["sf_found"].to(device),
+        "sf_action": move_actions(best, stm_black),
+        "sf_score": win + 0.5 * wdl[:, 1],
+        "sf_topk_action": move_actions(topk, stm_black[:, None]),
+        "sf_topk_cp": raw["sf_topk_cp"].to(device).float(),
+        "sf_topk_valid": topk != 0,
+    }
 
 
 def make_batch(raw: dict[str, torch.Tensor], device="cpu", dtype=torch.float32) -> Batch:
@@ -121,6 +156,7 @@ def make_batch(raw: dict[str, torch.Tensor], device="cpu", dtype=torch.float32) 
         self_elo=torch.where(stm_black, black, white),
         opp_elo=torch.where(stm_black, white, black),
         bin=raw["bin"].to(device),
+        **(stockfish_targets(raw, stm_black, device) if "sf_found" in raw else {}),
     )
 
 

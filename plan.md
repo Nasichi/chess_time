@@ -205,6 +205,8 @@ All arms use the same architecture, the same positions, the same number of steps
 | **A2** + engine policy | human move (`human` source) + Stockfish best move or top-4 (`engine` source) | as A1 | labels on the 50M subset |
 | **A3** engine only | Stockfish best move or top-4 | Stockfish WDL | labels only, i.e. DeepMind-style; trains on the 50M subset only |
 
+**Implementation (code done, 2026-11-14):** the `labels` section of a run config (`configs/a1_s5m.yaml` … `a3_s5m.yaml`). Labelled positions in a batch get a second forward pass with the `engine` source at a fixed rating conditioning, trained on Stockfish's expected score (HL-Gauss bins on the engine value head) and, in A2/A3, its best move or a soft top-k target. Engine terms are summed over labelled rows and divided by the batch size. Positions are labelled in a seeded random order (not the index order, which would cluster labels in a few batches), so budgets are nested prefixes. A3 trains on `chess-time data subset`, an index of only the labelled positions, with the human loss weights at 0.
+
 ### Additional axes
 - **Label-budget sweep** (dose-response): run A2 with Stockfish labels on 0 / 5 / 20 / 50M positions.
 - **Eval-DB arm:** A2 plus the Lichess eval DB as extra positions.

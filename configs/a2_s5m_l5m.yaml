@@ -1,0 +1,38 @@
+# Arm A2 with a 5M-position label budget (dose-response sweep, plan.md §8).
+# Budgets are nested: these labels are the first ones of the 50M run.
+name: a2_s5m_l5m
+seed: 0
+device: cuda
+data:
+  train_index: data/index/train
+  val_index: data/index/val
+  batch_size: 1024
+  workers: 4
+model:
+  preset: s5m
+  overrides: {}
+optim:
+  lr: 3.0e-4
+  weight_decay: 0.01
+  betas: [0.9, 0.98]
+  warmup_steps: 2000
+  total_steps: 130000
+  min_lr_ratio: 0.1
+  grad_clip: 1.0
+loss:
+  value_weight: 0.1
+  rating_weight: false
+labels:
+  dir: data/labels/train_sf5k        # chess-time label --index data/index/train --out data/labels/train_sf5k
+  max_positions: 5000000
+  engine_value: true
+  engine_policy: best
+  val_dir: data/labels/val_sf5k       # chess-time label --index data/index/val --out data/labels/val_sf5k --positions 20000
+train:
+  amp: true
+  compile: false
+  log_every: 100
+  val_every: 2000
+  val_batches: 50
+  ckpt_every: 2000
+  keep_ckpts: 3

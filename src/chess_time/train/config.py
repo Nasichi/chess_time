@@ -35,8 +35,37 @@ class OptimConfig:
 
 @dataclass
 class LossConfig:
-    value_weight: float = 0.1
+    policy_weight: float = 1.0  # human move (human source); 0 in the engine-only arm A3
+    value_weight: float = 0.1  # game result on the WDL head (human source)
     rating_weight: bool = False  # weight samples linearly by the mover's rating
+    engine_policy_weight: float = 1.0  # Stockfish move(s) (engine source), if labels.engine_policy
+    engine_value_weight: float = 0.1  # Stockfish expected score (engine source), if labels.engine_value
+    topk_temperature_cp: float = 50.0  # soft top-k target: softmax over centipawns / this
+
+
+ENGINE_POLICIES = ("none", "best", "topk")
+
+
+@dataclass
+class LabelConfig:
+    """Stockfish targets for the RQ1 arms (plan.md §8). dir=None is the human-only arm A0.
+
+    Labelled positions get an extra forward pass with the `engine` source embedding, trained on
+    Stockfish's move (A2, A3) and/or expected score (A1-A3). The budget is the first
+    `max_positions` labels, which are a random subset of the index (nested across budgets).
+    """
+
+    dir: str | None = None
+    max_positions: int | None = None  # required with dir: fixes the label set of a run
+    engine_value: bool = True
+    engine_policy: str = "none"  # none | best | topk
+    val_dir: str | None = None  # labels of validation positions, for engine metrics
+
+    def check(self) -> None:
+        if self.engine_policy not in ENGINE_POLICIES:
+            raise ValueError(f"labels.engine_policy must be one of {ENGINE_POLICIES}")
+        if self.dir is not None and not self.max_positions:
+            raise ValueError("labels.max_positions is required with labels.dir (the run's label budget)")
 
 
 @dataclass
@@ -59,6 +88,7 @@ class TrainConfig:
     model: ModelConfig = field(default_factory=ModelConfig)
     optim: OptimConfig = field(default_factory=OptimConfig)
     loss: LossConfig = field(default_factory=LossConfig)
+    labels: LabelConfig = field(default_factory=LabelConfig)
     train: LoopConfig = field(default_factory=LoopConfig)
 
     def to_dict(self) -> dict:
@@ -68,6 +98,7 @@ class TrainConfig:
         """Hash of everything that must not change when a run is resumed."""
         d = self.to_dict()
         ident = {k: d[k] for k in ("seed", "data", "model", "loss")}
+        ident["labels"] = {k: v for k, v in d["labels"].items() if k != "val_dir"}
         ident["data"] = {k: v for k, v in ident["data"].items() if k != "workers"}
         return hashlib.sha256(json.dumps(ident, sort_keys=True).encode()).hexdigest()[:16]
 
@@ -88,7 +119,9 @@ def _build(cls, values: dict):
 
 
 def config_from_dict(values: dict) -> TrainConfig:
-    return _build(TrainConfig, values)
+    cfg = _build(TrainConfig, values)
+    cfg.labels.check()
+    return cfg
 
 
 def load_config(path: Path) -> TrainConfig:

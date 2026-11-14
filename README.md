@@ -56,12 +56,17 @@ uv run chess-time data index --months 2026-10 --out data/index/val --no-balance 
 uv run chess-time bench loader --index data/index/train
 ```
 
-Stockfish labels for the "+SF" arms (not used by the trainer yet). This is CPU-heavy: about 186 positions/s per worker at 5k nodes.
+Stockfish labels for the "+SF" arms A1-A3 (plan.md §8). This is CPU-heavy: about 186 positions/s per worker at 5k nodes, so 50M positions take ~10-12 h with 8 workers. Labelling resumes where it stopped; positions are labelled in a fixed random order, so any prefix is a random subset spread over every batch (and the 5M/20M budgets are prefixes of the 50M one).
 
 ```bash
 uv run chess-time bench sf --index data/index/train --workers 8 --positions 4000
 uv run chess-time label --index data/index/train --out data/labels/train_sf5k --positions 50000000 --workers 8
+uv run chess-time label --index data/index/val --out data/labels/val_sf5k --positions 20000 --workers 8   # metrics
+uv run chess-time data subset --index data/index/train --labels data/labels/train_sf5k \
+    --positions 50000000 --out data/index/train_sf50m                                                    # for A3
 ```
+
+The arms are configs: `configs/a1_s5m.yaml` (Stockfish expected score on the engine value head), `a2_s5m.yaml` (plus Stockfish's best move as a second policy target under the `engine` source), `a2_s5m_l5m.yaml` / `a2_s5m_l20m.yaml` (label budgets) and `a3_s5m.yaml` (Stockfish targets only, labelled positions only). Labelled positions get a second forward pass with the engine source, so A1/A2 steps cost ~10-20 % more. Add them to `jobs/queue.yaml` when the labels exist. Validation then also reports `sf_agreement` (how often the human-conditioned move is Stockfish's) and, for the arms, the engine-source metrics. In Strength mode the engine uses the engine source and value head of such checkpoints automatically (UCI options `Source`, `ValueSource`).
 
 ## First GPU session
 

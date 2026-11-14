@@ -61,6 +61,31 @@ class PackedData:
         }
 
 
+def label_fields(labels: np.ndarray, ply: np.ndarray) -> dict[str, np.ndarray]:
+    """Stockfish labels for global plies (zeros where a ply has none); `labels` is sorted by ply."""
+    found = np.zeros(len(ply), dtype=bool)
+    rows = np.zeros(len(ply), dtype=np.int64)
+    if len(labels):
+        keys, ply_u = labels["ply"], np.asarray(ply).astype(np.uint64)  # same dtype: no float64 casts
+        rows = np.minimum(np.searchsorted(keys, ply_u), len(keys) - 1)
+        found = keys[rows] == ply_u
+    lab = labels[rows] if len(labels) else None
+
+    def column(name: str, shape: tuple) -> np.ndarray:
+        if lab is None:
+            return np.zeros((len(ply), *shape), dtype=np.int64)
+        values = lab[name].astype(np.int64)
+        return np.where(found.reshape(-1, *[1] * len(shape)), values, 0)
+
+    return {
+        "sf_found": found,
+        "sf_best": column("best", ()),
+        "sf_wdl": column("wdl", (3,)),
+        "sf_topk_move": column("topk_move", (4,)),
+        "sf_topk_cp": column("topk_cp", (4,)),
+    }
+
+
 class SampleIndex:
     def __init__(self, index_dir: Path):
         self.dir = Path(index_dir)
@@ -92,22 +117,30 @@ class BatchStream(torch.utils.data.IterableDataset):
         start_batch: int = 0,
         stop_batch: int | None = None,
         history: int = HISTORY,
+        labels: Path | None = None,
     ):
         self.index_dir = Path(index_dir)
         self.batch_size, self.seed, self.history = batch_size, seed, history
         self.start_batch, self.stop_batch = start_batch, stop_batch
+        self.labels_path = None if labels is None else Path(labels)
         self._index: SampleIndex | None = None
         self._data: PackedData | None = None
+        self._labels: np.ndarray | None = None
 
     def _open(self):
         if self._index is None:
             self._index = SampleIndex(self.index_dir)
             self._data = PackedData(self._index.info["shards"])
+            if self.labels_path is not None:
+                self._labels = np.load(self.labels_path, mmap_mode="r")
 
     def batch(self, b: int) -> dict[str, torch.Tensor]:
         self._open()
         sel = batch_samples(len(self._index), self.batch_size, self.seed, b)
-        raw = self._data.gather(self._index.samples["ply"][np.sort(sel)], self.history)
+        ply = np.asarray(self._index.samples["ply"][np.sort(sel)], dtype=np.int64)
+        raw = self._data.gather(ply, self.history)
+        if self._labels is not None:
+            raw.update(label_fields(self._labels, ply))
         out = {k: torch.from_numpy(v) for k, v in raw.items()}
         out["batch_index"] = torch.tensor(b)
         return out

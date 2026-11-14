@@ -1,7 +1,8 @@
 """Move choice in the two modes (plan.md §10).
 
 Strength:  rating conditioning at `strength_elo` for both sides, MCTS within the time budget,
-           most-visited move (temperature 0).
+           most-visited move (temperature 0). With a checkpoint trained on Stockfish targets
+           (arms A1-A3), `auto` uses the engine source for moves and the engine value head.
 TargetElo: conditioning at the target Elo (opponent: their real rating when known), moves sampled
            at temperature 1, no search unless `nodes` is set. A calibration table (RQ5) will map
            the requested Elo to these settings; until it exists the target is used as is.
@@ -14,7 +15,7 @@ from dataclasses import dataclass
 import chess
 import numpy as np
 
-from chess_time.engine.net import HUMAN, Net, legal_actions
+from chess_time.engine.net import ENGINE, ENGINE_ELO, HUMAN, Net, legal_actions
 from chess_time.search.mcts import Searcher, SearchResult
 from chess_time.search.timeman import Limits, TimeConfig, budget
 
@@ -28,6 +29,8 @@ class PlayerConfig:
     temperature: float | None = None  # None: 0 in Strength mode, 1 in TargetElo mode
     nodes: int = 0  # fixed search nodes per move; 0 = by time (Strength) or policy only (TargetElo)
     seed: int | None = None
+    source: str = "auto"  # policy source in Strength mode: auto | human | engine
+    value: str = "auto"  # value head in Strength mode: auto | human | engine
 
     @property
     def mode(self) -> str:
@@ -60,8 +63,25 @@ class Player:
         self.rng = np.random.default_rng(self.cfg.seed)
         self.searcher = Searcher(net)
 
+    def source(self) -> int:
+        """ENGINE only in Strength mode with a checkpoint that learned Stockfish's moves."""
+        if self.cfg.limit_strength or self.cfg.source == "human":
+            return HUMAN
+        if self.cfg.source == "engine" or self.net.engine_policy:
+            return ENGINE
+        return HUMAN
+
+    def value_head(self) -> str:
+        if self.cfg.limit_strength or self.cfg.value == "human":
+            return "human"
+        if self.cfg.value == "engine" or self.net.engine_value:
+            return "engine"
+        return "human"
+
     def ratings(self) -> tuple[int, int]:
         c = self.cfg
+        if self.source() == ENGINE:
+            return ENGINE_ELO, ENGINE_ELO
         if not c.limit_strength:
             return c.strength_elo, c.strength_elo
         return c.elo, c.opponent_elo or c.elo
@@ -74,7 +94,7 @@ class Player:
     def policy(self, board: chess.Board) -> tuple[list[chess.Move], np.ndarray, np.ndarray]:
         """Legal moves, their probabilities, and the WDL estimate for the side to move."""
         own, opp = self.ratings()
-        logits, wdl = self.net.evaluate_board(board, own, opp, HUMAN)
+        logits, wdl = self.net.evaluate_board(board, own, opp, self.source(), self.value_head())
         moves, actions = legal_actions(board)
         return moves, softmax(logits[actions]), wdl
 
@@ -120,7 +140,17 @@ class Player:
 
         time_ms, nodes = plan
         own, opp = self.ratings()
-        result = self.searcher.search(board, own, opp, time_ms, nodes, stop, report if on_info else None)
+        result = self.searcher.search(
+            board,
+            own,
+            opp,
+            time_ms,
+            nodes,
+            stop,
+            report if on_info else None,
+            self.source(),
+            self.value_head(),
+        )
         move = result.move
         if self.temperature() > 0:
             moves = [m for m, n, _, _ in result.visits if n > 0]
