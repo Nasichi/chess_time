@@ -37,6 +37,11 @@ class EngineSpec:
     limits: dict[str, str] = field(default_factory=dict)  # tc / nodes / st for this engine only
 
 
+def _abs(path: str) -> str:
+    """Absolute path for files given relative to the current directory (fastchess runs in out_dir)."""
+    return str(Path(path).resolve()) if Path(path).exists() else path
+
+
 def parse_spec(text: str, stockfish: str = STOCKFISH) -> EngineSpec:
     kv, flags = {}, []
     for token in shlex.split(text):
@@ -59,7 +64,7 @@ def parse_spec(text: str, stockfish: str = STOCKFISH) -> EngineSpec:
         spec = EngineSpec(name or f"sf{kv.get('UCI_Elo', '')}", cmd)
     elif "run" in kv:
         run = kv.pop("run")
-        args = ["--checkpoint", run, "--device", kv.pop("device", "cpu")]
+        args = ["--checkpoint", _abs(run), "--device", kv.pop("device", "cpu")]
         kv.setdefault("Threads", "1")
         spec = EngineSpec(name or Path(run).name, "scripts/uci.sh", args)
     elif "cmd" in kv:
@@ -88,9 +93,11 @@ class MatchConfig:
 
 
 def fastchess_command(a: EngineSpec, b: EngineSpec, cfg: MatchConfig, out_dir: Path) -> list[str]:
-    cmd = [cfg.fastchess]
+    """fastchess arguments; run them with cwd=out_dir (fastchess writes config.json there)."""
+    out_dir = out_dir.resolve()
+    cmd = [_abs(cfg.fastchess)]
     for e in (a, b):
-        cmd += ["-engine", f"cmd={e.cmd}", f"name={e.name}"]
+        cmd += ["-engine", f"cmd={_abs(e.cmd)}", f"name={e.name}"]
         if e.args:
             cmd.append("args=" + " ".join(e.args))
         cmd += [f"option.{k}={v}" for k, v in e.options.items()]
@@ -103,7 +110,7 @@ def fastchess_command(a: EngineSpec, b: EngineSpec, cfg: MatchConfig, out_dir: P
     cmd += each
     cmd += ["-rounds", str(math.ceil(cfg.games / 2)), "-repeat", "-concurrency", str(cfg.concurrency)]
     if cfg.book:
-        cmd += ["-openings", f"file={cfg.book}", "format=epd", "order=random", "-srand", str(cfg.seed)]
+        cmd += ["-openings", f"file={_abs(cfg.book)}", "format=epd", "order=random", "-srand", str(cfg.seed)]
     cmd += ["-pgnout", f"file={out_dir / 'games.pgn'}", "append=false", "nodes=true"]
     if cfg.adjudicate:
         cmd += ["-draw", "movenumber=40", "movecount=8", "score=10"]
@@ -187,7 +194,7 @@ def run_match(a: EngineSpec, b: EngineSpec, cfg: MatchConfig, out_dir: Path, log
     (out_dir / "command.txt").write_text(shlex.join(cmd) + "\n")
     log(f"match {a.name} vs {b.name}: {cfg.games} games, " + (f"{cfg.nodes} nodes" if cfg.nodes else cfg.tc))
     with open(out_dir / "fastchess.log", "w") as f:
-        proc = subprocess.run(cmd, stdout=f, stderr=subprocess.STDOUT)
+        proc = subprocess.run(cmd, stdout=f, stderr=subprocess.STDOUT, cwd=out_dir)
     if proc.returncode != 0:
         raise RuntimeError(f"fastchess failed ({proc.returncode}); see {out_dir / 'fastchess.log'}")
     result = {

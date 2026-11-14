@@ -13,3 +13,5 @@ target/
 /data/
 /runs/
 /tools/
+# fastchess resume state (written to its working directory)
+/config.json

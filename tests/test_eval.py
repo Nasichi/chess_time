@@ -46,7 +46,7 @@ def test_fastchess_command(tmp_path):
     text = " ".join(cmd)
     assert "args=--checkpoint runs/x --device cpu" in cmd and "option.UCI_Elo=2000" in cmd
     assert "-rounds 4 -repeat" in text and "nodes=400" in cmd and "tc=" not in text
-    assert "-sprt elo0=0 elo1=10" in text and f"file={tmp_path / 'games.pgn'}" in cmd
+    assert "-sprt elo0=0 elo1=10" in text and f"file={tmp_path.resolve() / 'games.pgn'}" in cmd
     assert "-openings" in cmd and "-concurrency" in cmd
 
 
@@ -111,3 +111,5 @@ def test_match_end_to_end(packed, tmp_path, monkeypatch):
         parse_spec(f"run={run} name=tiny"), parse_spec("stockfish"), cfg, tmp_path / "m", print
     )
     assert result["games"] == 2 and (tmp_path / "m" / "result.json").exists()
+    assert (tmp_path / "m" / "config.json").exists()  # fastchess state stays in the match directory
+    assert not (Path.cwd() / "config.json").exists()
