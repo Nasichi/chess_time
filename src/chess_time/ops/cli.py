@@ -42,10 +42,53 @@ def cmd_data_stats(args: argparse.Namespace) -> None:
     print(json.dumps(stats(args.root), indent=1))
 
 
+def cmd_train(args: argparse.Namespace) -> None:
+    from chess_time.ops.report import write_report
+    from chess_time.ops.runner import RUNS_ROOT, StopRequest, parse_deadline
+    from chess_time.train.config import load_config
+    from chess_time.train.sl import Trainer
+
+    cfg = load_config(args.config)
+    run_dir = args.run_dir or RUNS_ROOT / cfg.name
+    with StopRequest(RUNS_ROOT / "STOP") as stop:
+        trainer = Trainer(cfg, run_dir, device=args.device)
+        trainer.train(
+            max_steps=args.max_steps, deadline=parse_deadline(args.hours, args.until), should_stop=stop
+        )
+    print(f"report: {write_report(run_dir)}")
+
+
+def cmd_run(args: argparse.Namespace) -> None:
+    from chess_time.ops.runner import parse_deadline, run_session
+
+    for result in run_session(args.queue, parse_deadline(args.hours, args.until), device=args.device):
+        print(json.dumps(result))
+
+
+def cmd_stop(args: argparse.Namespace) -> None:
+    from chess_time.ops.runner import STOP_FILE
+
+    STOP_FILE.parent.mkdir(parents=True, exist_ok=True)
+    STOP_FILE.touch()
+    print(f"created {STOP_FILE}: the running session checkpoints and exits after the current step")
+
+
+def cmd_report(args: argparse.Namespace) -> None:
+    from chess_time.ops.report import write_report
+
+    print(write_report(args.run_dir).read_text())
+
+
 def cmd_bench_loader(args: argparse.Namespace) -> None:
     from chess_time.ops.bench import bench_loader
 
     print(json.dumps(bench_loader(args.index, args.batch_size, args.workers, args.batches), indent=1))
+
+
+def _add_deadline_args(parser: argparse.ArgumentParser) -> None:
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--hours", type=float, help="stop after this many hours")
+    group.add_argument("--until", help="stop at this local time, HH:MM")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -80,6 +123,27 @@ def build_parser() -> argparse.ArgumentParser:
     st = data.add_parser("stats", help="totals over packed shards")
     st.add_argument("--root", type=Path, default=DATA_ROOT)
     st.set_defaults(func=cmd_data_stats)
+
+    tr = sub.add_parser("train", help="train one config directly (resumes from its run directory)")
+    tr.add_argument("config", type=Path)
+    tr.add_argument("--device", help="override the config's device, e.g. cpu")
+    tr.add_argument("--run-dir", type=Path)
+    tr.add_argument("--max-steps", type=int)
+    _add_deadline_args(tr)
+    tr.set_defaults(func=cmd_train)
+
+    run = sub.add_parser("run", help="GPU session: work through the job queue until the deadline")
+    run.add_argument("--queue", type=Path, default=Path("jobs/queue.yaml"))
+    run.add_argument("--device", help="override every job's device")
+    _add_deadline_args(run)
+    run.set_defaults(func=cmd_run)
+
+    stop = sub.add_parser("stop", help="ask a running session to checkpoint and exit")
+    stop.set_defaults(func=cmd_stop)
+
+    rep = sub.add_parser("report", help="(re)write and print a run's report.md")
+    rep.add_argument("run_dir", type=Path)
+    rep.set_defaults(func=cmd_report)
 
     bench = sub.add_parser("bench", help="throughput benchmarks").add_subparsers(
         dest="bench_command", required=True

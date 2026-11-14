@@ -1,0 +1,9 @@
+# GPU session queue. `chess-time run --hours 8` (or `--until 07:00`) works through the enabled
+# jobs, highest priority first; a job continues in later sessions until its total_steps or its
+# gpu_hours budget is used up.
+jobs:
+  - id: a0_s5m
+    config: configs/a0_s5m.yaml
+    priority: 10
+    gpu_hours: 12
+    enabled: true
