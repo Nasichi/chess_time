@@ -9,7 +9,7 @@
 | D4 | Compute schedule | **The GPU is only available in sessions you start by hand**, typically overnight. Runs are split across sessions and resumed exactly where they stopped (§3). |
 | D5 | Language | Python for models and training. **Rust is fine** for hot paths: PGN parsing, move generation, MCTS, the self-play game farm. |
 | D6 | Disk | About **100 GB** of the 152 GB free disk is available for data. |
-| D7 | Status | Planning only. No implementation yet, and **nothing runs on the GPU until you say so.** |
+| D7 | Status | **Milestone 1 implemented (2026-11-14)**: Phases 0–3 as CPU-tested code (data pipeline, model, trainer, session runner, benchmarks). **Nothing has run on the GPU yet**; the first GPU session is yours to start (README, "First GPU session"). |
 | D8 | Scheduling | **No automatic scheduling.** You start every GPU job, CPU-heavy job and bot session yourself (§3). |
 | D9 | Lichess accounts | **One bot account.** Rated games are played in Strength mode; TargetElo mode plays casual games only (§12). |
 | D10 | Time control | **3-minute blitz: 3+0, and 3+2 with increment.** This drives the data focus, search budget and time management. |
@@ -56,7 +56,9 @@ Train a chess neural network in this repo and run it as a bot on Lichess. Streng
 ### GPU software stack
 - **Drivers.** PyTorch's ROCm wheels bundle the ROCm runtime, so only the in-kernel `amdgpu` driver is needed, and it's already there. The current ROCm release (10.1) lists gfx1030 via the Radeon PRO W6800/V620. The consumer RX 6800 XT uses the same chip but isn't officially listed, so treat it as "works but unsupported."
 - **Precision.** RDNA2 has no matrix cores and no fast bf16, so use **fp16 autocast with a GradScaler**. Peak throughput for a 6800 XT is about 20.7 TFLOPS fp32 and 41.5 TFLOPS fp16; expect to achieve 25–40 % of that.
+- **Installed (2026-11-14):** torch 2.15.0 from the `rocm10.0` index (`rocm10.1` had no torch wheels yet). torch pins `rocm[device-all]`; `pyproject.toml` overrides that to `rocm[libraries,device-gfx1030]`, which avoids ~8 GB of libraries for other GPUs.
 - **Fallbacks if the wheels lack gfx1030 kernels:** try older indexes (`rocm7.2`, `rocm6.4`), use the `rocm/pytorch` Docker image, or set `HSA_OVERRIDE_GFX_VERSION=10.3.0`.
+- **Hiding the GPU:** ROCm 10 rejects `HIP_VISIBLE_DEVICES=-1` (the process aborts); set it to an empty string instead. The test suite does this.
 
 ### Budget per 8-hour session (estimates; Phase 0 replaces them with measurements)
 Assumptions: an 8-hour session, and about 6 × params × 64 tokens FLOPs per training position at roughly 10 TFLOPS effective.
@@ -67,7 +69,7 @@ Assumptions: an 8-hour session, and about 6 × params × 64 tokens FLOPs per tra
 | Supervised training, 23M model | ~1k positions/s | ~33M positions (1B positions would take about 30 sessions) |
 | ES fine-tuning, 5M model, policy-only games | ~4k games per generation, ~1 min per generation | ~400–500 generations |
 | Self-play, 5M model, 32 simulations per move | ~5–10k network evaluations/s | ~40–80k games |
-| Stockfish labelling (CPU only, ~5k nodes per position) | ~1–2k positions/s (needs measuring) | ~30–60M positions |
+| Stockfish labelling (CPU only, 5k nodes per position) | **Measured:** 186 positions/s per engine (Stockfish 19, ~1M nodes/s); ~1–1.3k/s expected with 6–10 workers | ~30–37M positions |
 
 **Consequence:** research comparisons run at **"ablation scale"**: 3–5M models and 1–3 sessions per arm. Only the winning recipe gets scaled up.
 
@@ -138,8 +140,9 @@ Assumptions: an 8-hour session, and about 6 × params × 64 tokens FLOPs per tra
 ## 6. Data (budget: ~100 GB)
 
 ### Human games
-- **Source:** **`Lichess/standard-chess-games`** on Hugging Face: 7.14B games as Parquet, partitioned by month, CC0. Filter on header columns (`WhiteElo`, `BlackElo`, `TimeControl`, `Termination`) **without parsing moves**.
-  - Unverified: whether `movetext` keeps the `[%clk]` comments. If it doesn't, use the raw `.pgn.zst` dumps from database.lichess.org.
+- **Source:** the official monthly dumps from **database.lichess.org** (`.pgn.zst`, ~31 GB for 2026-10, CC0). They are **streamed** through curl into a Rust reader that filters on the headers and packs the kept games, so **no raw file touches the disk**. The dumps include `[%clk]` for every move and `[%eval]` for analysed games.
+  - Not used: the Hugging Face Parquet mirror ends at 2025-09 and is about twice the size per month.
+  - Measured on 2026-10: 44 % of games pass the filter (3- and 5-minute blitz, no bots, ≥10 plies). Clocks are known for 97 % of plies, 8.8 % of plies are under 30 s, and 11 % carry a Stockfish eval. Packed size is ~2.8 KB per game.
 - **Filtering (adapted from Maia-3, focused on our 3-minute target):**
   - Rated standard games. Core set: **3+0 and 3+2**, Lichess's most-played blitz time controls. Add nearby blitz (3+1, 5+0, 5+3) for volume; rapid only as an optional extra.
   - Drop games that were abandoned or very short.
@@ -331,36 +334,15 @@ chess_time/
   data/ runs/  git-ignored
 ```
 
-### uv setup (sketch)
-```toml
-[project]
-name = "chess-time"
-requires-python = ">=3.12,<3.14"
-dependencies = ["torch", "numpy", "chess", "polars", "huggingface-hub", "zstandard", "tqdm", "nevergrad", "pyyaml", "tensorboard"]
-
-[project.scripts]
-chess-time-uci = "chess_time.engine.uci:main"
-chess-time = "chess_time.ops.cli:main"
-
-[tool.uv.sources]
-torch = [{ index = "pytorch-rocm" }]
-chess-time-core = { workspace = true }
-
-[tool.uv.workspace]
-members = ["rust/chess_time_core"]
-
-[[tool.uv.index]]
-name = "pytorch-rocm"
-url = "https://download.pytorch.org/whl/rocm10.1"   # Phase 0: confirm gfx1030 works, else fall back
-explicit = true
-```
+### uv setup
+See `pyproject.toml`: torch from the PyTorch `rocm10.0` index (gfx1030 libraries only), the Rust crate `rust/chess_time_core` as a uv workspace member built by maturin, and the `chess-time` CLI entry point. Setup and commands are in `README.md`.
 
 ## 14. Roadmap (N = 8-hour GPU sessions; CPU-only work and coding aren't counted)
 | Phase | Work | N | Exit criterion |
 |---|---|---|---|
-| **0. Environment** | uv project, ROCm torch. `bench_gpu.py` and `bench_sf.py` run in the **first GPU session you start** | 1 | Measured throughputs replace the §2 estimates |
-| **1. Data** | Rust PGN packer, ply shards, loader, Stockfish labelling of the 50M subset | 0 (CPU) | ≥100M positions packed; loader faster than training; labels done |
-| **2. Ops** | Job queue, session runner with stop and exact resume (with a test), session report | 0 | A run killed and resumed matches an uninterrupted run (up to floating-point non-determinism) |
+| **0. Environment** | uv project, ROCm torch (**code done**). `chess-time bench gpu` and `bench sf` run in the **first GPU session you start** | 1 | Measured throughputs replace the §2 estimates |
+| **1. Data** | Rust PGN packer, ply shards, loader (**code done**; loader ~1.9M positions/s on CPU). Remaining: fetch the months, Stockfish labelling of the 50M subset | 0 (CPU) | ≥100M positions packed; loader faster than training; labels done |
+| **2. Ops** | Job queue, session runner with stop and exact resume, session report (**done**; resume is bit-identical on CPU in tests) | 0 | A run killed and resumed matches an uninterrupted run (up to floating-point non-determinism) |
 | **3. Baseline A0** | 5M Chessformer, human only | 1–2 | ≥50 % move-matching |
 | **4. Engine and bot** | UCI wrapper, Rust MCTS, fastchess harness, Stockfish ladder, time management, bot online at 3+0 / 3+2 | 1 (evaluation) | Ladder Elo known for A0 policy-only and with MCTS |
 | **5. RQ1 ablation** | Arms A1–A3, seeds, label-budget sweep | ~6–10 | RQ1 write-up |
@@ -406,6 +388,6 @@ All earlier questions are answered (§0). One action item for you:
 - Salimans et al., Evolution Strategies as a Scalable Alternative to RL: [arXiv 1703.03864](https://arxiv.org/abs/1703.03864)
 - David, van den Herik, Koppel, Netanyahu, *Genetic Algorithms for Evolving Computer Chess Programs*, IEEE TEC 2014
 - Stockfish SPSA tuner: [zamar/spsa](https://github.com/zamar/spsa); fastchess: [Disservin/fastchess](https://github.com/Disservin/fastchess)
-- Data: [Lichess games (HF)](https://huggingface.co/datasets/Lichess/standard-chess-games), [Lichess evaluations (HF)](https://huggingface.co/datasets/Lichess/chess-position-evaluations), [database.lichess.org](https://database.lichess.org)
+- Data: [Lichess games (HF mirror, ends 2025-09)](https://huggingface.co/datasets/Lichess/standard-chess-games), [Lichess evaluations (HF)](https://huggingface.co/datasets/Lichess/chess-position-evaluations), [database.lichess.org](https://database.lichess.org)
 - Lichess bots: [lichess-bot](https://github.com/lichess-bot-devs/lichess-bot), [Welcome Lichess Bots](https://lichess.org/blog/WvDNticAAMu_mHKP/welcome-lichess-bots)
 - ROCm: [compatibility matrix](https://rocm.docs.amd.com/en/latest/compatibility/compatibility-matrix.html), [PyTorch on ROCm](https://rocm.docs.amd.com/projects/install-on-linux/en/latest/install/3rd-party/pytorch-install.html)

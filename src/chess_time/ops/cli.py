@@ -79,6 +79,28 @@ def cmd_report(args: argparse.Namespace) -> None:
     print(write_report(args.run_dir).read_text())
 
 
+def cmd_label(args: argparse.Namespace) -> None:
+    from chess_time.data.sf_label import LabelConfig, label_index
+
+    cfg = LabelConfig(
+        stockfish=args.stockfish, nodes=args.nodes, multipv=args.multipv, workers=args.workers, nice=args.nice
+    )
+    n = label_index(args.index, args.out, args.positions, cfg)
+    print(f"{args.out}: {n:,} positions labelled")
+
+
+def cmd_bench_sf(args: argparse.Namespace) -> None:
+    from chess_time.ops.bench import bench_sf
+
+    print(json.dumps(bench_sf(args.index, args.nodes, args.workers, args.positions), indent=1))
+
+
+def cmd_bench_gpu(args: argparse.Namespace) -> None:
+    from chess_time.ops.bench import bench_gpu
+
+    bench_gpu(args.device, args.quick, args.out)
+
+
 def cmd_bench_loader(args: argparse.Namespace) -> None:
     from chess_time.ops.bench import bench_loader
 
@@ -154,6 +176,30 @@ def build_parser() -> argparse.ArgumentParser:
     bl.add_argument("--workers", type=int, default=4)
     bl.add_argument("--batches", type=int, default=60)
     bl.set_defaults(func=cmd_bench_loader)
+
+    bs = bench.add_parser("sf", help="Stockfish labelling throughput (CPU)")
+    bs.add_argument("--index", type=Path, required=True)
+    bs.add_argument("--nodes", type=int, default=5000)
+    bs.add_argument("--workers", type=int, default=6)
+    bs.add_argument("--positions", type=int, default=600)
+    bs.set_defaults(func=cmd_bench_sf)
+
+    bg = bench.add_parser("gpu", help="GPU throughput (matmul, training, inference); run in a GPU session")
+    bg.add_argument("--device", default="cuda")
+    bg.add_argument("--quick", action="store_true", help="tiny sizes (smoke test, works on CPU)")
+    bg.add_argument("--out", type=Path, default=Path("runs/bench"))
+    bg.set_defaults(func=cmd_bench_gpu)
+
+    lb = sub.add_parser("label", help="Stockfish labels for the first N positions of an index (CPU)")
+    lb.add_argument("--index", type=Path, required=True)
+    lb.add_argument("--out", type=Path, required=True, help="e.g. data/labels/train_sf5k")
+    lb.add_argument("--positions", type=int, required=True)
+    lb.add_argument("--nodes", type=int, default=5000)
+    lb.add_argument("--multipv", type=int, default=1)
+    lb.add_argument("--workers", type=int, default=6)
+    lb.add_argument("--nice", type=int, default=10)
+    lb.add_argument("--stockfish", default="tools/stockfish")
+    lb.set_defaults(func=cmd_label)
     return parser
 
 

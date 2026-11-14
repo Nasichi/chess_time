@@ -34,6 +34,7 @@ class PackedData:
         self.game_start = self.games["ply_start"].astype(np.int64)
 
     def rows(self, ply: np.ndarray) -> np.ndarray:
+        ply = np.asarray(ply, dtype=np.int64)  # uint64 - int64 would silently become float64
         out = np.empty((len(ply), PLY_BYTES), dtype=np.uint8)
         shard = np.searchsorted(self.shard_start, ply, side="right") - 1
         for s in np.unique(shard):
